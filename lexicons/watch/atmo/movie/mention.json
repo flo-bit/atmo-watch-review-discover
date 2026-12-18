@@ -1,0 +1,52 @@
+{
+	"lexicon": 1,
+	"id": "watch.atmo.movie.mention",
+	"defs": {
+		"main": {
+			"type": "record",
+			"description": "A machine-generated association between a public Bluesky post and the movie it appears to review. Published by a discovery service account, not by the post's author. Contains no copied post text.",
+			"key": "any",
+			"record": {
+				"type": "object",
+				"required": ["subject", "author", "subjectCreatedAt", "tmdbId", "createdAt"],
+				"properties": {
+					"subject": {
+						"type": "ref",
+						"ref": "com.atproto.repo.strongRef",
+						"description": "The exact app.bsky.feed.post version that was evaluated. Invalid if the post was edited or deleted."
+					},
+					"author": {
+						"type": "string",
+						"format": "did",
+						"description": "DID of the original post's author. Always the repository in subject.uri, never the publishing account."
+					},
+					"subjectCreatedAt": {
+						"type": "string",
+						"format": "datetime",
+						"description": "The original post's own createdAt value, not the discovery or publication time."
+					},
+					"tmdbId": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "TMDB movie id."
+					},
+					"sentiment": {
+						"type": "integer",
+						"minimum": -100,
+						"maximum": 100,
+						"description": "Estimated reaction of the author to the movie, from -100 (very negative) to 100 (very positive). Model output, not a rating given by the author. Omitted when unknown."
+					},
+					"containsSpoilers": {
+						"type": "boolean",
+						"description": "Whether the post itself reveals plot details such as deaths, twists, endings, surprise cameos or post-credits scenes, or carries an explicit spoiler warning. Model output. Omitted when unknown."
+					},
+					"createdAt": {
+						"type": "string",
+						"format": "datetime",
+						"description": "When this mention record was published."
+					}
+				}
+			}
+		}
+	}
+}

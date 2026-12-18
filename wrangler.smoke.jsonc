@@ -1,0 +1,21 @@
+// Local smoke test only: no AI binding, no publisher, ingest mode. See README.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "review-discovery-smoke",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	"triggers": { "crons": ["*/2 * * * *", "1-59/2 * * * *"] },
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "review-discovery-smoke",
+			"database_id": "00000000-0000-0000-0000-000000000001",
+			"migrations_dir": "migrations"
+		}
+	],
+	"vars": {
+		"MODE": "ingest",
+		"JETSTREAM_URL": "wss://jetstream.us-east.bsky.network",
+		"MAX_EVENTS_PER_RUN": "20000"
+	}
+}

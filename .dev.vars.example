@@ -1,0 +1,4 @@
+# Local development only. Copy to .dev.vars. Never commit real values.
+MODE=ingest
+TMDB_READ_TOKEN=
+PUBLISHER_APP_PASSWORD=

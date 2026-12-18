@@ -1,0 +1,32 @@
+{
+	"name": "review-discovery",
+	"private": true,
+	"version": "0.0.1",
+	"type": "module",
+	"packageManager": "pnpm@10.30.1",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"check": "tsc --noEmit",
+		"test": "vitest run",
+		"dev": "wrangler dev --test-scheduled",
+		"db:migrate:local": "wrangler d1 migrations apply review-discovery --local",
+		"types": "wrangler types --env-interface CloudflareEnv",
+		"backfill": "tsx src/backfill/cli.ts"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20261216.1",
+		"@types/node": "^24.19.5",
+		"tsx": "^4.23.16",
+		"typescript": "^6.0.3",
+		"vitest": "~4.1.12",
+		"wrangler": "^4.176.0"
+	},
+	"dependencies": {
+		"@atcute/car": "^6.2.0",
+		"@atcute/cbor": "^2.3.8",
+		"@atcute/cid": "^2.5.0",
+		"@atcute/repo": "^3.0.0"
+	}
+}

@@ -1,0 +1,63 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "review-discovery",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"observability": { "enabled": true },
+	// Even minutes: main run (ingest, live AI, all PDS writes, retractions).
+	// Odd minutes: backfill AI only (own per-invocation D1, connection and subrequest limits).
+	"triggers": { "crons": ["*/2 * * * *", "1-59/2 * * * *"] },
+	// Operational bound, not a cost guarantee. Measured parse and filter cost is about 4 ms
+	// per 1,000 events, so a 60,000-event run needs well under 1 s. See README "Infrastructure cost".
+	"limits": { "cpu_ms": 10000 },
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "review-discovery",
+			"database_id": "ffebedfc-0f16-45ef-850a-42d1533ace7b",
+			"migrations_dir": "migrations"
+		}
+	],
+	"ai": { "binding": "AI" },
+	"vars": {
+		// off | ingest | dry-run | live | retract. Start with off; see README.
+		"MODE": "off",
+		"JETSTREAM_URL": "wss://jetstream.us-east.bsky.network",
+		"APPVIEW_URL": "https://public.api.bsky.app",
+		// The only accepted gateway: postpaid Workers AI, authenticated, $15 sliding 30-day spend rule.
+		"AI_GATEWAY_ID": "atmo-watch-reviews",
+		// Gross micro-USD (published token rates, free allowance not assumed).
+		// Live per UTC month, paced by day: $5 while the backfill runs, up to 8000000 afterwards.
+		"AI_MONTHLY_LIMIT_MICRO_USD": "5000000",
+		// One-time backfill pool across all runs (max 10000000). 0 = backfill rows are not processed.
+		"BACKFILL_LIMIT_MICRO_USD": "0",
+		// All pools over a rolling 31 days, kept within the gateway's $15 sliding 30-day rule.
+		// Backfill only gets what is left after a full live month.
+		"AI_WINDOW_LIMIT_MICRO_USD": "15000000",
+		// Per invocation. A backfill candidate needs up to 2 calls.
+		"AI_MAX_CALLS_PER_RUN": "24",
+		// Concurrent AI and TMDB calls per wave (Workers allow 6 connections waiting for headers).
+		"AI_CONCURRENCY": "6",
+		"CANDIDATES_PER_RUN": "20",
+		// Backfill work per 2-minute run, after live work.
+		"BACKFILL_CANDIDATES_PER_RUN": "10",
+		// Backfill AI pauses while this many backfill mentions wait to be published.
+		"BACKFILL_MAX_WRITE_BACKLOG": "500",
+		// Mentions created per main run in one applyWrites call (live first, max 200).
+		"PUBLISH_PER_RUN": "25",
+		"BACKFILL_PUBLISH_PER_RUN": "10",
+		// Conservative copies of the PDS write limits (5,000 per hour, 35,000 per day).
+		// Backfill keeps 600/h and 3,000/day free for live; live keeps 100/h and 500/day for deletes.
+		"PDS_WRITE_POINTS_HOUR": "4800",
+		"PDS_WRITE_POINTS_DAY": "34500",
+		"FRESHNESS_MINUTES": "30",
+		"MAX_EVENTS_PER_RUN": "60000",
+		"MAX_PENDING": "2000",
+		// atmo.watch. The Worker checks the DID document names this PDS before logging in.
+		"PUBLISHER_DID": "did:plc:vtoxifxivaabq2pw3x5srqt6",
+		"PUBLISHER_PDS_URL": "https://fibercap.us-west.host.bsky.network"
+	}
+	// Secrets (wrangler secret put): TMDB_READ_TOKEN, PUBLISHER_APP_PASSWORD
+}
