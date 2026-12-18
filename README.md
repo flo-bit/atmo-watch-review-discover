@@ -1,6 +1,6 @@
-# review-discovery
+# atmo-watch-review-discover
 
-A scheduled Cloudflare Worker that finds public Bluesky posts reviewing a movie and publishes a small `watch.atmo.movie.mention` record for each one. The records go to a dedicated publishing account. They are not shown on atmo.watch: its Contrail config does not index this collection, and adding it later is a separate decision.
+A scheduled Cloudflare Worker that finds public Bluesky posts reviewing a movie and publishes a small `watch.atmo.movie.mention` record for each one. The records go to a dedicated publishing account. [atmo.watch](https://atmo.watch) indexes those associations and fetches the original posts from Bluesky for display. The [Watch app](https://github.com/flo-bit/atmo-watch) lives in a separate repository.
 
 No UI, queue, Durable Object, Contrail or separate server. D1 holds only operational state. The publishing account's PDS is the source of truth for published mentions.
 
