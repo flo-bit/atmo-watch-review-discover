@@ -57,7 +57,14 @@
 		"MAX_PENDING": "2000",
 		// atmo.watch. The Worker checks the DID document names this PDS before logging in.
 		"PUBLISHER_DID": "did:plc:vtoxifxivaabq2pw3x5srqt6",
-		"PUBLISHER_PDS_URL": "https://fibercap.us-west.host.bsky.network"
+		"PUBLISHER_PDS_URL": "https://fibercap.us-west.host.bsky.network",
+		// Opt-outs: authors who block this account or deny AI inference are never processed,
+		// and their mentions are retracted. Sources default to the public instances below.
+		"OPTOUT_SUBJECT_DID": "did:plc:vtoxifxivaabq2pw3x5srqt6",
+		"OPTOUT_HANDLE": "atmo.watch",
+		"ALLUVIUM_URL": "https://backfill.atmo.tools",
+		"CONSTELLATION_URL": "https://constellation.microcosm.blue",
+		"RELAY_URL": "https://relay1.us-east.bsky.network"
 	}
 	// Secrets (wrangler secret put): TMDB_READ_TOKEN, PUBLISHER_APP_PASSWORD
 }

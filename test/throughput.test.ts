@@ -133,7 +133,7 @@ describe('waves', () => {
 
 describe('separate backfill AI job', () => {
 	it('processes 300 candidates within the per-invocation D1 query limit', async () => {
-		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined, AI_CONCURRENCY: '8' });
+		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined, AI_CONCURRENCY: '8' });
 		insertBackfill(s.fake, 300);
 		const queries = countQueries(s.fake);
 		const r = await s.bf();
@@ -167,7 +167,7 @@ describe('separate backfill AI job', () => {
 	});
 
 	it('a stale job cannot write results to an invalidated or reclaimed row', async () => {
-		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
+		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
 		insertBackfill(s.fake, 2);
 		const ai = new FakeAi();
 		const run = ai.run.bind(ai);
@@ -185,7 +185,7 @@ describe('separate backfill AI job', () => {
 	});
 
 	it('a crashed job’s claims expire and rows are picked up again', async () => {
-		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
+		const s = setup({ MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
 		insertBackfill(s.fake, 2);
 		s.fake.sqlite.exec(`UPDATE posts SET claim = 'dead', claim_until = ${T0 + 60_000}`);
 		await s.bf(clock(T0));

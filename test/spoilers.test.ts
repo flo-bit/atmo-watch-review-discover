@@ -20,6 +20,7 @@ function setup(env: Record<string, string | undefined> = {}, ai = new FakeAi({ s
 		ai,
 		env: e,
 		js,
+		fetch,
 		odd: (now = clock()) => runBackfillAi(e, { ai, fetch, now, log: quiet }),
 		even: (now = clock()) => runOnce(e, { jetstream: js, ai, fetch, now, log: quiet })
 	};
@@ -142,7 +143,9 @@ describe('retro classification (odd-minute job)', () => {
 	it('waits when the AppView is unavailable instead of giving up', async () => {
 		const s = setup();
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
-		const r = await runBackfillAi(s.env, { ai: s.ai, fetch: (async () => new Response('', { status: 503 })) as typeof fetch, now: clock(), log: quiet });
+		const down = (async (input: RequestInfo | URL, init?: RequestInit) =>
+			String(input).includes('app.bsky.feed.getPosts') ? new Response('', { status: 503 }) : s.fetch(input, init)) as typeof fetch;
+		const r = await runBackfillAi(s.env, { ai: s.ai, fetch: down, now: clock(), log: quiet });
 		expect(r.spoilers).toEqual({});
 		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: null, spoiler_note: null });
 	});

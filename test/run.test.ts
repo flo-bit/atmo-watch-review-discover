@@ -147,7 +147,7 @@ describe('ingest and checkpoint', () => {
 describe('pipeline', () => {
 	it('dry run decides without publishing anything', async () => {
 		const { fake, net, ai, run } = setup([ev({ seq: 1, rkey: 'a' })], {
-			env: { MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined }
+			env: { MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined }
 		});
 		const r = await run();
 		expect(ai.calls.map((c) => c.model)).toEqual(['@cf/cloudflare/clef-flash', '@cf/cloudflare/clairic-flash']);

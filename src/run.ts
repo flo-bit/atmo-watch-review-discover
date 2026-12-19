@@ -33,6 +33,7 @@ import { POINTS_DELETE, POINTS_CREATE, POINTS_UPDATE, availablePoints, cleanupPo
 import { resolveMovie, splitTitleYear } from './tmdb';
 import { mentionRkey, utcDay } from './util';
 import type { Pool } from './budget';
+import { type OptOuts, denyStatements, loadOptOuts, notSkipped } from './optout';
 
 /** Runs every 2 minutes. Everything below fits well inside one interval. */
 const LEASE_TTL_MS = 5 * 60_000;
@@ -75,6 +76,7 @@ export interface RunReport {
 	stopped?: string;
 	spoilers?: Record<string, number>;
 	spoilerUpdates?: Record<string, number>;
+	optOut?: Record<string, number | boolean | string>;
 }
 
 interface Ctx {
@@ -89,6 +91,8 @@ interface Ctx {
 	log: (event: Record<string, unknown>) => void;
 	report: RunReport;
 	session?: Session | null;
+	/** Loaded once per invocation; null when the sets are unavailable (fail closed). */
+	optOuts?: OptOuts | null;
 }
 
 function backoff(attempts: number): number {
@@ -139,11 +143,14 @@ export async function runOnce(env: Env, deps: Deps = {}): Promise<RunReport> {
 		await processRetractions(ctx);
 		const jetstream = deps.jetstream ?? workersJetstream(cfg.jetstreamUrl);
 		await ingest(ctx, jetstream);
-		if (cfg.mode === 'dry-run' || cfg.mode === 'live') {
+		// Opt-outs after ingest, so candidates stored this run are covered too. Without the
+		// sets, nothing below spends AI, publishes or updates records; retractions continue.
+		const optOuts = cfg.mode === 'dry-run' || cfg.mode === 'live' || (cfg.mode === 'ingest' && cfg.publisher) ? await applyOptOuts(ctx) : null;
+		if ((cfg.mode === 'dry-run' || cfg.mode === 'live') && optOuts) {
 			const ai = deps.ai === undefined ? (env.AI as AiRunner | undefined) : deps.ai;
 			if (ai) await processPending(ctx, ai);
 		}
-		if (cfg.mode === 'live') {
+		if (cfg.mode === 'live' && optOuts) {
 			// Backfill decisions made during a paid dry run are published without new AI calls.
 			await db
 				.prepare("UPDATE posts SET status = 'publishing', next_at = 0 WHERE source = 'backfill' AND status = 'dry_run' AND tmdb_id IS NOT NULL")
@@ -189,6 +196,39 @@ async function checkPins(ctx: Ctx): Promise<string | null> {
 
 function timeLeft(ctx: Ctx, deadline: number): boolean {
 	return ctx.now() - ctx.start < deadline;
+}
+
+// ---------------------------------------------------------------- opt-outs
+
+/** The opt-out sets for this invocation, loaded once. Null means unavailable: fail closed. */
+async function getOptOuts(ctx: Ctx): Promise<OptOuts | null> {
+	if (ctx.optOuts !== undefined) return ctx.optOuts;
+	const res = await loadOptOuts(ctx.db, ctx.cfg.optOut, ctx.fetch, ctx.now());
+	if (!res.ok) {
+		ctx.log({ event: 'optout_unavailable', reason: res.reason });
+		ctx.report.optOut = { available: false, reason: res.reason };
+		return (ctx.optOuts = null);
+	}
+	ctx.report.optOut = { available: true, ...res.sets.stats };
+	return (ctx.optOuts = res.sets);
+}
+
+/**
+ * Main run only (single writer): authors who block the publisher or deny AI inference are
+ * removed from every queue in one transaction. Rows that may exist on the PDS join the
+ * existing retraction queue; the rest become rejected tombstones.
+ */
+async function applyOptOuts(ctx: Ctx): Promise<OptOuts | null> {
+	const sets = await getOptOuts(ctx);
+	if (!sets || sets.deny.size === 0) return sets;
+	try {
+		const [retract, rejected] = await ctx.db.batch(denyStatements(ctx.db, sets.denyJson, ctx.now()));
+		ctx.report.optOut = { ...ctx.report.optOut, toRetract: retract.meta.changes, dropped: rejected.meta.changes };
+		return sets;
+	} catch (e) {
+		ctx.log({ event: 'optout_apply_failed', error: String(e).slice(0, 300) });
+		return (ctx.optOuts = null);
+	}
 }
 
 // ---------------------------------------------------------------- ingest
@@ -365,10 +405,10 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<void> {
 	const live = (
 		await db
 			.prepare(
-				`SELECT * FROM posts WHERE source = 'live' AND status = 'pending' AND next_at <= ?1 AND event_ms >= ?2
+				`SELECT * FROM posts WHERE source = 'live' AND status = 'pending' AND next_at <= ?1 AND event_ms >= ?2${notSkipped(4)}
 				 ORDER BY event_ms DESC LIMIT ?3`
 			)
-			.bind(ctx.now(), ctx.now() - PENDING_TTL_MS, cfg.candidatesPerRun)
+			.bind(ctx.now(), ctx.now() - PENDING_TTL_MS, cfg.candidatesPerRun, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	await processRows(ctx, ai, live, 'live', cfg.ai!.maxCallsPerRun, stats, null);
@@ -596,11 +636,11 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner): Promise<void> {
 		await db
 			.prepare(
 				`SELECT * FROM posts WHERE spoilers IS NULL AND spoiler_note IS NULL
-				   AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2))
+				   AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2))${notSkipped(2)}
 				 ORDER BY CASE status WHEN 'publishing' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, updated_at
 				 LIMIT ?1`
 			)
-			.bind(cfg.spoilerRetroPerRun)
+			.bind(cfg.spoilerRetroPerRun, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	if (rows.length === 0) return;
@@ -729,6 +769,12 @@ export async function runBackfillAi(env: Env, deps: Deps = {}): Promise<RunRepor
 		report
 	};
 	try {
+		// No AI at all without the opt-out sets.
+		const optOuts = await getOptOuts(ctx);
+		if (!optOuts) {
+			report.stopped = 'optout_unavailable';
+			return report;
+		}
 		// Spoiler retro classification first: it does not depend on the publish backlog.
 		if (cfg.spoilerRetroPerRun > 0) await classifySpoilers(ctx, ai);
 		if (cfg.backfillCandidatesPerRun === 0) return report;
@@ -747,11 +793,11 @@ export async function runBackfillAi(env: Env, deps: Deps = {}): Promise<RunRepor
 				.prepare(
 					`UPDATE posts SET claim = ?1, claim_until = ?2 WHERE uri IN (
 					   SELECT uri FROM posts WHERE source = 'backfill' AND status = 'pending' AND next_at <= ?3
-					     AND (claim IS NULL OR claim_until <= ?3)
+					     AND (claim IS NULL OR claim_until <= ?3)${notSkipped(5)}
 					   ORDER BY bf_rank LIMIT ?4)
 					 RETURNING *`
 				)
-				.bind(token, until, start, cfg.backfillCandidatesPerRun)
+				.bind(token, until, start, cfg.backfillCandidatesPerRun, optOuts.skipJson)
 				.all<PostRow>()
 		).results.sort((a, b) => (a.bf_rank ?? 0) - (b.bf_rank ?? 0));
 		const stats: Record<string, number> = {};
@@ -928,14 +974,14 @@ async function publishReady(ctx: Ctx): Promise<void> {
 	const liveCap = Math.min(cfg.publishPerRun, 25);
 	const live = (
 		await db
-			.prepare("SELECT * FROM posts WHERE source = 'live' AND status = 'publishing' AND next_at <= ?1 ORDER BY updated_at LIMIT ?2")
-			.bind(ctx.now(), liveCap)
+			.prepare(`SELECT * FROM posts WHERE source = 'live' AND status = 'publishing' AND next_at <= ?1${notSkipped(3)} ORDER BY updated_at LIMIT ?2`)
+			.bind(ctx.now(), liveCap, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	const backfill = (
 		await db
-			.prepare("SELECT * FROM posts WHERE source = 'backfill' AND status = 'publishing' AND next_at <= ?1 ORDER BY bf_rank LIMIT ?2")
-			.bind(ctx.now(), Math.max(0, Math.min(cfg.backfillPublishPerRun, cfg.publishPerRun - live.length)))
+			.prepare(`SELECT * FROM posts WHERE source = 'backfill' AND status = 'publishing' AND next_at <= ?1${notSkipped(3)} ORDER BY bf_rank LIMIT ?2`)
+			.bind(ctx.now(), Math.max(0, Math.min(cfg.backfillPublishPerRun, cfg.publishPerRun - live.length)), ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	if (live.length + backfill.length === 0) return;
@@ -1095,10 +1141,10 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 	const rows = (
 		await db
 			.prepare(
-				`SELECT * FROM posts WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL
+				`SELECT * FROM posts WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL${notSkipped(2)}
 				 ORDER BY updated_at LIMIT ?1`
 			)
-			.bind(cfg.spoilerUpdatesPerRun)
+			.bind(cfg.spoilerUpdatesPerRun, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	if (rows.length === 0) return;

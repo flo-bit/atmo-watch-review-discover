@@ -117,7 +117,7 @@ describe('worker processing of backfill rows', () => {
 	});
 
 	it('processes in fair rank order and charges the backfill pool, not the live month', async () => {
-		const s = await imported(3, { BACKFILL_CANDIDATES_PER_RUN: '2', MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
+		const s = await imported(3, { BACKFILL_CANDIDATES_PER_RUN: '2', MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
 		await s.cycle();
 		const done = rows(s.fake).filter((x) => x.status !== 'pending');
 		expect(done.map((x) => x.bf_rank)).toEqual([1, 1]);
@@ -147,7 +147,7 @@ describe('worker processing of backfill rows', () => {
 	});
 
 	it('a dry-run decision is published later without new AI calls', async () => {
-		const s = await imported(1, { MODE: 'dry-run', PUBLISHER_DID: undefined, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
+		const s = await imported(1, { MODE: 'dry-run', PUBLISHER_DID: undefined, OPTOUT_SUBJECT_DID: PUBLISHER, PUBLISHER_PDS_URL: undefined, PUBLISHER_APP_PASSWORD: undefined });
 		await s.cycle();
 		const calls = s.ai.calls.length;
 		expect(rows(s.fake).every((x) => x.status === 'dry_run')).toBe(true);

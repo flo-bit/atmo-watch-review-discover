@@ -1,3 +1,5 @@
+import type { OptOutSources } from './optout';
+
 /**
  * AI budgets in gross micro-USD (published token rates, no free allowance assumed).
  * Live: monthly, paced by day. Target $5 while the backfill runs, up to $8 afterwards.
@@ -48,6 +50,11 @@ export interface Env {
 	PUBLISH_PER_RUN?: string;
 	SPOILER_RETRO_PER_RUN?: string;
 	SPOILER_UPDATES_PER_RUN?: string;
+	ALLUVIUM_URL?: string;
+	CONSTELLATION_URL?: string;
+	RELAY_URL?: string;
+	OPTOUT_SUBJECT_DID?: string;
+	OPTOUT_HANDLE?: string;
 }
 
 export interface AiConfig {
@@ -90,6 +97,8 @@ export interface Config {
 	ai: AiConfig | null;
 	tmdbToken: string | null;
 	publisher: PublisherConfig | null;
+	/** Sources for blocks and AI preferences. Required whenever AI runs or mentions are published. */
+	optOut: OptOutSources;
 	/** Reasons the requested mode cannot run. Non-empty means the run does nothing but report. */
 	errors: string[];
 }
@@ -188,6 +197,30 @@ export function parseConfig(env: Env): Config {
 		errors.push('PUBLISHER_DID, PUBLISHER_PDS_URL and PUBLISHER_APP_PASSWORD are required');
 	}
 
+	// Opt-outs: blockers of this account, and preference overrides naming it or its handle.
+	// Always the publisher when one is configured; OPTOUT_SUBJECT_DID only fills in for a
+	// dry run without a publisher and must otherwise agree with it.
+	const override = (env.OPTOUT_SUBJECT_DID ?? '').trim();
+	const subjectDid = publisher?.did || override;
+	if (publisher && override && override !== publisher.did) errors.push('OPTOUT_SUBJECT_DID must equal PUBLISHER_DID');
+	const handle = (env.OPTOUT_HANDLE ?? 'atmo.watch').trim().toLowerCase();
+	const origin = (name: string, value: string | undefined, fallback: string) => {
+		const v = (value ?? fallback).trim().replace(/\/$/, '');
+		if (!/^https:\/\/[a-z0-9.-]+(:\d+)?$/.test(v)) errors.push(`${name} must be an https origin`);
+		return v;
+	};
+	const optOut: OptOutSources = {
+		alluviumUrl: origin('ALLUVIUM_URL', env.ALLUVIUM_URL, 'https://backfill.atmo.tools'),
+		constellationUrl: origin('CONSTELLATION_URL', env.CONSTELLATION_URL, 'https://constellation.microcosm.blue'),
+		relayUrl: origin('RELAY_URL', env.RELAY_URL, 'https://relay1.us-east.bsky.network'),
+		subjectDid,
+		entities: [subjectDid.toLowerCase(), handle, `at://${subjectDid}`.toLowerCase()].filter((x) => x.length > 0)
+	};
+	if ((mode === 'dry-run' || mode === 'live') && !DID_RE.test(subjectDid)) {
+		errors.push('OPTOUT_SUBJECT_DID (or PUBLISHER_DID) must name the account whose blockers opt out');
+	}
+	if (!/^[a-z0-9.-]{1,253}$/.test(handle)) errors.push('OPTOUT_HANDLE must be a handle');
+
 	return {
 		mode,
 		jetstreamUrl,
@@ -207,6 +240,7 @@ export function parseConfig(env: Env): Config {
 		ai,
 		tmdbToken: env.TMDB_READ_TOKEN ?? null,
 		publisher,
+		optOut,
 		errors
 	};
 }

@@ -195,6 +195,18 @@ export interface NetState {
 	/** Answer every PDS request with a redirect. */
 	redirect: boolean;
 	requests: string[];
+	/** Alluvium export of community.lexicon.preference.ai: [did, rkey, record]. */
+	prefs: [string, string, unknown][];
+	/** Snapshot time in ms (default: after every test clock, so never stale). */
+	snapshotMs: number;
+	snapshotCursor: number;
+	/** Drop the export's end line, or answer opt-out sources with this status. */
+	exportCut: boolean;
+	optOutStatus: Partial<Record<'alluvium' | 'constellation' | 'relay', number>>;
+	/** DIDs with an app.bsky.graph.block of the publisher (Constellation backlinks). */
+	blockers: string[];
+	/** Extra DIDs the relay lists for the preference collection (beyond `prefs`). */
+	relayExtra: string[];
 }
 
 export function fakeNet(over: Partial<NetState> = {}): { fetch: typeof fetch; net: NetState } {
@@ -217,6 +229,13 @@ export function fakeNet(over: Partial<NetState> = {}): { fetch: typeof fetch; ne
 		deleteResponse: null,
 		redirect: false,
 		requests: [],
+		prefs: [],
+		snapshotMs: Date.parse('2027-01-01T00:00:00Z'),
+		snapshotCursor: 1,
+		exportCut: false,
+		optOutStatus: {},
+		blockers: [],
+		relayExtra: [],
 		...over
 	};
 	const json = (body: unknown, status = 200) =>
@@ -225,6 +244,31 @@ export function fakeNet(over: Partial<NetState> = {}): { fetch: typeof fetch; ne
 		const url = new URL(input instanceof Request ? input.url : String(input));
 		net.requests.push(`${init?.method ?? 'GET'} ${url.host}${url.pathname}`);
 		if (url.host === 'api.themoviedb.org') return json({ results: net.tmdbResults }, net.tmdbStatus);
+		if (url.host === 'backfill.atmo.tools') {
+			if (net.optOutStatus.alluvium) return json({ error: 'x' }, net.optOutStatus.alluvium);
+			const timeUs = net.snapshotMs * 1000;
+			if (url.pathname === '/alluvium/head') return json({ cursor: net.snapshotCursor, time_us: timeUs, excludes: ['app.bsky.*'] });
+			if (url.pathname === '/export') {
+				const lines = [...net.prefs]
+					.sort((a, b) => (a[0] + a[1] < b[0] + b[1] ? -1 : 1))
+					.map(([did, rkey, record]) => JSON.stringify({ uri: `at://${did}/community.lexicon.preference.ai/${rkey}`, cid: 'bafyreix', time_us: timeUs, record }));
+				if (!net.exportCut) lines.push(JSON.stringify({ end: true, cursor: net.snapshotCursor, time_us: timeUs, records: net.prefs.length }));
+				return new Response(lines.join('\n') + '\n', { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+			}
+		}
+		if (url.host === 'constellation.microcosm.blue') {
+			if (net.optOutStatus.constellation) return json({ error: 'x' }, net.optOutStatus.constellation);
+			// Two records per page, to exercise pagination.
+			const start = Number(url.searchParams.get('cursor') ?? '0');
+			const all = url.searchParams.get('source') === 'app.bsky.graph.block:subject' && url.searchParams.get('subject') === PUBLISHER ? net.blockers : [];
+			const page = all.slice(start, start + 2).map((did) => ({ did, collection: 'app.bsky.graph.block', rkey: '3block' }));
+			return json({ total: all.length, records: page, cursor: start + 2 < all.length ? String(start + 2) : null });
+		}
+		if (url.host === 'relay1.us-east.bsky.network') {
+			if (net.optOutStatus.relay) return json({ error: 'x' }, net.optOutStatus.relay);
+			const dids = [...new Set([...net.prefs.map((p) => p[0]), ...net.relayExtra])];
+			return json({ repos: dids.map((did) => ({ did })) });
+		}
 		if (url.host === 'plc.directory') {
 			const did = decodeURIComponent(url.pathname.slice(1));
 			return json({ id: did, service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: net.docPds }] });
