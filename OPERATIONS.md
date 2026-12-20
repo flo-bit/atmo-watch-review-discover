@@ -350,7 +350,7 @@ The `run` log line reports events, candidates, the checkpoint and why ingest sto
 
 ### Manual deployment
 
-For an existing installation, follow [D1 rollout](#d1-rollout) first. The checked-in defaults are not the deployed settings.
+Apply migrations through `0006_live_queues.sql` **before deploying this Worker**. Its queries require those indexes. For an existing installation, follow [D1 rollout](#d1-rollout) first. The checked-in defaults are not the deployed settings.
 
 1. The D1 database `review-discovery` exists and its id is in `wrangler.jsonc`. Run `wrangler d1 migrations apply review-discovery --remote`.
 2. The AI Gateway `atmo-watch-reviews` exists (see "Gateway").
@@ -397,7 +397,7 @@ Miniflare D1, Wrangler 4.176.0, base `0be632d` versus migration 0006. Synthetic 
 | Spoiler update selection | 16,095 | 1 | Empty partial `posts_spoiler_update` |
 | Opt-out retraction | 19,146 | 9,151 | `posts_did_status(did, status)` instead of status OR scans |
 | Opt-out rejection | 9,151 | 9,151 | Same author/status seeks, now explicit |
-| Whole idle cycle | 153,626 | 18,322 | Includes both opt-out updates on every main run |
+| Whole idle cycle | 153,626 | 18,323 | Includes both opt-out updates and the fallback eligibility check (one `ai_day` row) |
 
 A successful 50-call wave with existing month/day rows and 300 input tokens per Clef call went from 400 to 256 statements, 650 to 552 reads and 400 to 302 D1 rows written. Both charged 570,000,000 pico-USD. A duplicate settlement rolled back on the `fence` constraint. `test/queues.test.ts` checks actual Worker SQL plans and TTL boundaries. `test/throughput.test.ts` checks SQLite logical changes, not D1 index charges.
 
@@ -434,14 +434,14 @@ The existing Clairic Flash call has a third field, `spoilers`, so there is no ex
 - **Unknown.** An invalid or missing answer leaves `spoilers` NULL and never fails the review decision. The create then omits `containsSpoilers`.
 - **Stored.** D1 keeps `posts.spoilers` (NULL, 0 or 1) and `posts.spoiler_remote`, which is what the PDS record carries.
 
-### Already decided posts (retro classification)
+### Missing spoiler answers
 
-New live rows can still lack a valid spoiler answer. Fallback runs after live work and cleanup under the same lease and opt-outs, only with spare AI calls and time. Gateway or database stops suppress it. It may lag under sustained load; monitor both counts in [D1 rollout](#d1-rollout).
+New live rows can still lack a valid spoiler answer. Fallback runs after publication, retractions and cleanup under the same lease and opt-outs, only with spare time and calls. A live pacing denial stops further live waves but does not consume a call or block the separate fallback pool. A gateway refusal, accounting error or overrun stops both. Monitor both queue counts in [D1 rollout](#d1-rollout) for lag.
 
-- **Rows.** Up to `SPOILER_RETRO_PER_RUN` rows with `spoilers IS NULL`: `publishing` first (their create then carries the field), then `pending` at stage 2, then `published`.
+- **Rows.** Up to `SPOILER_RETRO_PER_RUN` missing answers: first posts still awaiting publication, then stage-2 pending posts, then published posts.
 - **Text.** Stored text when present. Otherwise the post is re-read from the AppView with the same exact CID, author and moderation-label check as publishing. A changed, deleted or hidden source is noted `spoiler_note = 'source_changed'` and never classified. If the AppView is down, the run waits.
 - **One small call.** A Clairic Flash call with only the `spoilers` field, in the same batched waves, reservations and concurrency. Matching, title, year and sentiment are not rerun.
-- **Budget.** Charged to the one-time backfill pool, which includes the window rule that keeps live priority.
+- **Budget.** Before selecting rows or calling the AppView, check the one-time pool and rolling window, leaving a full live month free. If the pool is disabled or even the smallest hold cannot fit, `spoilers.budget_skipped: 1` means the queue was not read. The next run checks again. Actual requests can cost more: every call still needs an atomic reservation against the current lease and both limits.
 - **Writes.** Results only fill the spoiler columns of the same CID, so they cannot race the main writer. After 3 AI failures a row is noted `ai_failed`.
 
 ### Updating old records

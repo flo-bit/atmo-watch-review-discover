@@ -1,4 +1,4 @@
-import { MODELS, type ModelKey, type Pool, type Settlement, actualPico, reserveMany, settleMany, worstCasePico } from './budget';
+import { BACKFILL_BUCKET, MODELS, type ModelKey, type Pool, type Settlement, actualPico, budgetStatus, reserveMany, settleMany, windowChargedPico, worstCasePico } from './budget';
 import type { AiConfig } from './config';
 import { normalizeText, utf8Bytes } from './util';
 
@@ -73,6 +73,15 @@ function limits(cfg: AiConfig, pool: Pool) {
 	};
 }
 
+/** Skip rehydration if even an empty post cannot fit. Only reserveMany authorizes calls. */
+export async function canTrySpoilers(db: D1Database, cfg: AiConfig, nowMs: number): Promise<boolean> {
+	const { poolLimitPico, windowCapPico } = limits(cfg, BACKFILL_BUCKET);
+	const minHold = worstCasePico('clairicFlash', utf8Bytes(JSON.stringify(spoilerInput(buildState('', null)))));
+	const pool = await budgetStatus(db, BACKFILL_BUCKET);
+	if (pool?.disabled || (pool?.reserved_pico ?? 0) + minHold > poolLimitPico) return false;
+	return (await windowChargedPico(db, nowMs)) + minHold <= windowCapPico;
+}
+
 /** `spoilers` is a Clairic Flash call with only the spoiler field. */
 export type WaveTask = { model: 'clefFlash' | 'clairicFlash' | 'spoilers'; state: string };
 export type WaveResult =
@@ -85,9 +94,10 @@ export type WaveResult =
  * Run one wave of AI calls with bounded concurrency and two D1 batches in total:
  * reserve all holds, run calls (at most `concurrency` at once), then settle or fail all.
  *
- * - Every hold is reserved before any call starts; denied tasks are never called.
- * - A gateway cap error or an over-hold cost stops launching more
- *   calls. Holds of tasks that were never launched are released (provably unspent).
+ * - A budget denial skips that task and stops later waves in this pool. Other
+ *   approved holds in this wave can still run, including smaller ones after a denial.
+ * - A gateway cap or overrun stops further launches across pools. Only provably
+ *   unlaunched calls get their entire hold back.
  * - Launched calls keep their full hold on errors, timeouts, missing or invalid usage, or
  *   invalid answers. Cost above the hold disables the pool.
  * - If the final settlement batch fails, every launched hold stays reserved.

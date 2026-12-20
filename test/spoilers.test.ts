@@ -151,12 +151,61 @@ describe('fallback classification', () => {
 		expect(calls).toBe(1);
 	});
 
-	it('keeps a full live month free in the shared window', async () => {
+	it.each(['disabled', 'exhausted', 'window'])('skips queue, AppView and reservations when blocked by %s, then recovers', async (reason) => {
 		const s = setup();
-		await seedPublished(s, 'a', SPOILER_TEXT);
-		s.fake.sqlite.exec(`INSERT INTO ai_day (day, charged_pico) VALUES ('2026-12-17', ${10e12 - 1000})`);
-		expect((await s.run()).spoilers).toMatchObject({ budget: 1 });
+		const a = await seedPublished(s, 'a', SPOILER_TEXT);
+		if (reason === 'window') {
+			// Just short of the $10 window left after protecting a $5 live month.
+			s.fake.sqlite.exec(`INSERT INTO ai_day (day, charged_pico) VALUES ('2026-11-18', ${10e12 - 1000})`);
+		} else {
+			s.env.BACKFILL_LIMIT_MICRO_USD = '9000000';
+			s.fake.sqlite.prepare('INSERT INTO budget_month (month, disabled, reserved_pico) VALUES (?, ?, ?)')
+				.run(BACKFILL_BUCKET, reason === 'disabled' ? 1 : 0, reason === 'exhausted' ? 9e12 : 0);
+		}
+		const work: string[] = [];
+		s.fake.beforeStatement = (sql) => {
+			if (/posts_missing_spoilers|INSERT INTO (ai_attempt|budget_month|ai_day)/.test(sql)) work.push(sql);
+		};
+		for (const now of [T0, T0 + 120_000]) {
+			expect((await s.run(clock(now))).spoilers).toEqual({ budget_skipped: 1 });
+		}
+		expect(work).toEqual([]);
+		expect(s.net.requests.some((url) => url.includes('getPosts'))).toBe(false);
 		expect(s.ai.calls).toHaveLength(0);
+		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: null, spoiler_note: null });
+
+		if (reason === 'disabled') s.fake.sqlite.exec("UPDATE budget_month SET disabled = 0 WHERE month = 'backfill'");
+		if (reason === 'exhausted') s.env.BACKFILL_LIMIT_MICRO_USD = '10000000';
+		// The charge from November 18 leaves the rolling window on December 19.
+		expect((await s.run(clock(T0 + 86_400_000))).spoilers).toEqual({ yes: 1 });
+		expect(s.ai.calls).toHaveLength(1);
+		expect(row(s.fake, a.uri).spoilers).toBe(1);
+	});
+
+	it('still requires atomic authorization if the pool closes after the eligibility check', async () => {
+		const s = setup();
+		const a = await seedPublished(s, 'a', SPOILER_TEXT);
+		s.fake.beforeStatement = (sql) => {
+			if (sql.includes('posts_missing_spoilers')) {
+				s.fake.sqlite.exec("INSERT INTO budget_month (month, disabled) VALUES ('backfill', 1)");
+			}
+		};
+		expect((await s.run()).spoilers).toEqual({ budget: 1 });
+		expect(s.ai.calls).toHaveLength(0);
+		expect(s.fake.query('SELECT id FROM ai_attempt')).toHaveLength(0);
+		expect(row(s.fake, a.uri).spoilers).toBeNull();
+	});
+
+	it('can spend unused calls on fallback when only the live pacing cap denies a hold', async () => {
+		const s = setup({ AI_MAX_CALLS_PER_RUN: '1' });
+		await seedPublished(s, 'a', SPOILER_TEXT);
+		s.js.frames = [ev({ seq: 1, rkey: 'b' })];
+		s.fake.sqlite.exec(`INSERT INTO budget_month (month, reserved_pico) VALUES ('2026-12', ${Math.floor(5e12 * 18 / 31)})`);
+		const r = await s.run();
+		expect(r.ai).toEqual({ clef_budget: 1 });
+		expect(r.spoilers).toEqual({ yes: 1 });
+		expect(s.ai.calls).toHaveLength(1);
+		expect(s.fake.query('SELECT month FROM ai_attempt')).toEqual([{ month: BACKFILL_BUCKET }]);
 	});
 
 	it('never classifies a changed, deleted or hidden source', async () => {

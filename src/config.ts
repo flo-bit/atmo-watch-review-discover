@@ -5,7 +5,7 @@ import type { OptOutSources } from './optout';
  * Live: monthly, paced by day. Only the optional spoiler fallback can draw from
  * the remaining one-time backfill pool.
  * Window: all pools together over a rolling 31 days, kept within the gateway's $15
- * sliding 30-day spend rule. Backfill may only use what is left after the live limit.
+ * sliding 30-day spend rule. Spoiler fallback leaves room for a full live month.
  */
 export const LIVE_MAX_MICRO_USD = 8_000_000;
 export const BACKFILL_MAX_MICRO_USD = 10_000_000;

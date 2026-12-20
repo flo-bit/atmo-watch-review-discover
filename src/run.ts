@@ -1,4 +1,4 @@
-import { type AiRunner, REVIEW_THRESHOLD, adjacentYear, buildState, groundTitle, runWave } from './ai';
+import { type AiRunner, REVIEW_THRESHOLD, adjacentYear, buildState, canTrySpoilers, groundTitle, runWave } from './ai';
 import { DECISION_VERSION, MENTION_COLLECTION, type Config, type Env, parseConfig } from './config';
 import {
 	type PostRow,
@@ -523,6 +523,8 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 			}
 		}
 		await flush();
+		// A paced live denial leaves unused calls for the independent spoiler pool.
+		// A gateway or database stop suppresses all remaining AI work.
 		if (wave.stop) return wave.stop === 'budget' ? maxCalls - calls : 0;
 		// Rows not in this wave keep waiting; rows that passed stage 0 come back for stage 1.
 		const remaining = active.filter((r) => !waveRows.has(r) && r.stage < 2);
@@ -571,10 +573,8 @@ function retryStatement(ctx: Ctx, row: PostRow): D1PreparedStatement {
 const SPOILER_MAX_ATTEMPTS = 3;
 
 /**
- * Classify already-decided rows that have no spoiler result: publishing first (they are
- * about to be created, so the create can carry the field), then pending stage 2, then
- * published. Only the spoiler columns are written, and only while the row is still at the
- * same CID with no result.
+ * After the publication pass, prefer rows still awaiting creation, then pending
+ * stage 2, then published. Only fill missing spoiler results on the same CID.
  *
  * Text comes from the row if still stored, otherwise from the AppView with the same exact
  * CID, author and moderation-label check as publishing. A changed, deleted or hidden source
@@ -584,6 +584,10 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner, limit: number): Promise<
 	const { db, cfg } = ctx;
 	const stats: Record<string, number> = {};
 	ctx.report.spoilers = stats;
+	if (!(await canTrySpoilers(db, cfg.ai!, ctx.now()))) {
+		stats.budget_skipped = 1;
+		return;
+	}
 	const bump = (k: string, n = 1) => (stats[k] = (stats[k] ?? 0) + n);
 	const rows = (
 		await db
