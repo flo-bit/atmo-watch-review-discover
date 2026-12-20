@@ -117,6 +117,7 @@ export interface PostRow {
 	link_title: string | null;
 	subject_created_at: string;
 	event_ms: number;
+	updated_at: number;
 	attempts: number;
 	next_at: number;
 	sentiment: number | null;

@@ -236,9 +236,7 @@ describe('opt-outs in the pipeline', () => {
 		await s.main(clock(T0 + 200_000));
 		expect(s.ai.calls.length).toBe(0);
 		expect(s.net.applyCalls).toBe(0);
-		expect(s.fake.query("SELECT value->>'uri' AS uri FROM live_pages, json_each(items) WHERE kind = 'seen'"))
-			.toEqual([{ uri: postUri(AUTHOR, 'new') }]);
-		expect(s.fake.query('SELECT * FROM posts')).toHaveLength(0);
+		expect(statusOf(s, postUri(AUTHOR, 'new'))).toEqual({ status: 'rejected', reason: 'opted_out' });
 	});
 
 	it('when the sets are unavailable: no AI, no publishing, no opt-out deletes; ingest and retractions continue', async () => {

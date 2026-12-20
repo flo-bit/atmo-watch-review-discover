@@ -1,10 +1,7 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { budgetStatus, reserveMany } from '../src/budget';
 import { acquireLease, getCheckpoint, getMeta, releaseLease } from '../src/db';
 import { MAX_SNAPSHOT_AGE_MS } from '../src/optout';
-import { LiveQueue } from '../src/queue';
 import { runOnce } from '../src/run';
 import { postUri } from '../src/util';
 import { createDb, tracked } from './d1';
@@ -24,9 +21,9 @@ function setup() {
 	return { d1, fake, fetch, net, env, js, ai, uri, version, run };
 }
 
-it('rolls back checkpoint and pages together and discards the failed in-memory copy', async () => {
+it('rolls back checkpoint and pending rows together on failure', async () => {
 	const s = setup();
-	s.fake.beforeStatement = (sql) => { if (sql.includes('INSERT INTO live_pages')) throw new Error('D1'); };
+	s.fake.beforeStatement = (sql) => { if (sql.includes('INSERT INTO posts')) throw new Error('D1'); };
 	expect((await s.run()).stopped).toBe('flush_failed');
 	expect(await getCheckpoint(s.d1)).toBeNull();
 	expect(s.ai.calls).toHaveLength(0);
@@ -34,18 +31,19 @@ it('rolls back checkpoint and pages together and discards the failed in-memory c
 	expect((await s.run()).published).toBe(1);
 });
 
-it('deduplicates later sequences exactly for six hours, retaining no rejected text or post row', async () => {
+it('deduplicates later sequences exactly for six hours, retaining no rejected text', async () => {
 	const s = setup();
 	s.ai.b.review = 0;
 	await s.run();
-	expect(s.fake.query('SELECT * FROM posts')).toHaveLength(0);
-	const [{ items }] = s.fake.query<{ items: string }>('SELECT items FROM live_pages');
-	expect(JSON.parse(items)).toEqual([{ uri: s.uri, cid: s.version, until: T0 + 21600000 }]);
+	expect(tracked(s.fake)).toEqual([{ uri: s.uri, cid: s.version, status: 'rejected', text: null, reason: 'not_review' }]);
 	s.js.frames.push(ev({ seq: 2, rkey: 'a', cid: s.version }));
 	await s.run(T0 + 21600000);
 	expect(s.ai.calls).toHaveLength(1);
 	s.js.frames.push(ev({ seq: 3, rkey: 'a', cid: s.version }));
 	await s.run(T0 + 21600001);
+	expect(tracked(s.fake)).toHaveLength(0);
+	s.js.frames.push(ev({ seq: 4, rkey: 'a', cid: s.version }));
+	await s.run(T0 + 21600002);
 	expect(s.ai.calls).toHaveLength(2);
 });
 
@@ -58,7 +56,7 @@ it('bounds retries even across repeated deaths after settlement, and does not re
 		const time = T0 + i * 3600000;
 		await expect(s.run(time)).rejects.toThrow('crash');
 		expect(s.fake.query('SELECT settled FROM in_flight')).toEqual([{ settled: 1 }]);
-		expect(s.fake.query('SELECT * FROM posts')).toHaveLength(0);
+		expect(s.fake.query('SELECT status, stage FROM posts')).toEqual([{ status: 'pending', stage: 1 }]);
 		s.fake.beforeStatement = undefined;
 		expect((await s.run(time + 120000)).recovered).toBe(1);
 	}
@@ -84,7 +82,7 @@ it('recovers a pre-launch reservation without refund, including a spoiler wave',
 	await reserve('live');
 	expect((await s.run(T0 + 2000)).recovered).toBe(1);
 	expect((await budgetStatus(s.d1, T0))!.reserved_pico).toBe(123);
-	expect((await LiveQueue.load(s.d1, T0)).pending.get(s.uri)?.attempts).toBe(1);
+	expect(s.fake.query('SELECT attempts FROM posts')).toEqual([{ attempts: 1 }]);
 	s.env.MODE = 'live';
 	s.ai.b.spoilers = undefined;
 	await s.run(T0 + 200000);
@@ -94,7 +92,7 @@ it('recovers a pre-launch reservation without refund, including a spoiler wave',
 	expect((await budgetStatus(s.d1, 'backfill'))!.reserved_pico).toBe(123);
 });
 
-it('fences result writes after lease loss; a later delete invalidates the recovered page', async () => {
+it('fences result writes after lease loss; a later delete invalidates the recovered candidate', async () => {
 	const s = setup();
 	const original = s.ai.run.bind(s.ai);
 	s.ai.run = async (...args) => {
@@ -102,7 +100,7 @@ it('fences result writes after lease loss; a later delete invalidates the recove
 		return original(...args);
 	};
 	await expect(s.run()).rejects.toThrow(/CHECK/);
-	expect((await LiveQueue.load(s.d1, T0)).pending.get(s.uri)?.stage).toBe(0);
+	expect(s.fake.query('SELECT stage FROM posts')).toEqual([{ stage: 0 }]);
 	await releaseLease(s.d1, 'replacement');
 	s.js.frames.push(ev({ seq: 2, rkey: 'a', op: 'delete' }));
 	expect((await s.run(T0 + 120000)).invalidated).toBe(1);
@@ -130,6 +128,62 @@ it('pages past unknown authors without publishing or retracting their queued rec
 		SELECT 'at://did:plc:unknown/app.bsky.feed.post/'||i,'did:plc:unknown',i,'bafyreiold','publishing','2026',0,i,1 FROM seq`);
 	expect((await s.run()).published).toBe(1);
 	expect(s.fake.query("SELECT count(*) AS n FROM posts WHERE status = 'publishing'")).toEqual([{ n: 60 }]);
+});
+
+it('seeks one window per tick through tied skipped timestamps across all work queues', async () => {
+	const s = setup();
+	Object.assign(s.env, { BACKFILL_LIMIT_MICRO_USD: '10000000', SPOILER_RETRO_PER_RUN: '50', SPOILER_UPDATES_PER_RUN: '20' });
+	s.net.relayExtra = ['did:plc:a', 'did:plc:z'];
+	// Pending sorts descending, all other queues ascending. The only eligible
+	// entries are behind 220 unknown authors' rows in each ordering.
+	for (const [prefix, status, spoilers] of [
+		['pending', 'pending', 0], ['create', 'publishing', 0], ['update', 'published', 1], ['missing', 'published', null]
+	] as const) {
+		const did = status === 'pending' ? 'did:plc:z' : 'did:plc:a';
+		s.fake.sqlite.prepare(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<220)
+			INSERT INTO posts (uri,did,rkey,cid,status,subject_created_at,event_ms,updated_at,spoilers)
+			SELECT 'at://${did}/app.bsky.feed.post/${prefix}'||i,'${did}',i,'unknowncid',?,'2026',?,0,? FROM seq`)
+			.run(status, T0 - 60000, spoilers);
+	}
+	for (const rkey of ['update', 'missing']) {
+		const uri = postUri(AUTHOR, rkey);
+		s.fake.sqlite.prepare(`INSERT INTO posts (uri,did,rkey,cid,status,subject_created_at,event_ms,updated_at,spoilers,text)
+			VALUES (?,?,?,'bafyreiold','published','2026',0,0,?,'Watched Paddington 2, great film')`)
+			.run(uri, AUTHOR, rkey, rkey === 'update' ? 1 : null);
+	}
+	for (let run = 0; run < 3; run++) {
+		const selects: string[] = [];
+		s.fake.beforeStatement = (sql) => {
+			if (sql.includes('SELECT * FROM posts INDEXED BY')) selects.push(sql);
+		};
+		const r = await s.run(T0 + run * 120000);
+		expect(selects).toHaveLength(6); // pending, publishing, update, one per fallback priority
+		for (const sql of selects) {
+			expect(sql).not.toContain('OFFSET');
+			const plans = s.fake.query<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`);
+			expect(plans.some((p) => p.detail.includes('TEMP B-TREE'))).toBe(false);
+		}
+		expect(r.published).toBe(run === 2 ? 1 : 0);
+		expect(s.ai.calls).toHaveLength(run === 2 ? 3 : 0);
+	}
+	expect(s.fake.query("SELECT count(*) AS n FROM posts WHERE did IN ('did:plc:a','did:plc:z')")).toEqual([{ n: 880 }]);
+	expect(s.fake.query("SELECT spoiler_note FROM posts WHERE rkey = 'update'")).toEqual([{ spoiler_note: 'record_absent' }]);
+	expect(s.fake.query("SELECT spoilers FROM posts WHERE rkey = 'missing'")).toEqual([{ spoilers: 1 }]);
+	expect(s.fake.query("SELECT key FROM meta WHERE key LIKE 'scan:%'")).toEqual([]);
+});
+
+it('bounds delayed rows too and returns to a newly eligible head after the tail', async () => {
+	const s = setup();
+	s.fake.sqlite.exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<110)
+		INSERT INTO posts (uri,did,rkey,cid,status,subject_created_at,event_ms,updated_at,next_at,text)
+		SELECT 'at://did:plc:x/app.bsky.feed.post/'||i,'did:plc:x',i,'bafyreiold','pending','2026',${T0},0,${T0 + 300000},'A movie review' FROM seq`);
+	await s.run();
+	expect(s.ai.calls).toHaveLength(0);
+	expect(await getMeta(s.d1, 'scan:pending')).not.toBeNull();
+	expect((await s.run(T0 + 120000)).published).toBe(1);
+	expect(await getMeta(s.d1, 'scan:pending')).toBeNull();
+	s.ai.b.review = 0;
+	expect((await s.run(T0 + 360000)).ai?.clef).toBe(20);
 });
 
 it('keeps a TMDB retry with its answer, without repeating either inference', async () => {
@@ -168,7 +222,7 @@ it('persists outstanding denials independently of refresh, even after expiry or 
 	expect(await getMeta(s.d1, 'optout_applied')).toBe('[]');
 });
 
-it('applies unchanged denials only to new pages, including after an unavailable run, and handles re-blocks', async () => {
+it('rejects new rows for previously denied authors even through an unavailable run, and handles re-blocks', async () => {
 	const s = setup();
 	s.net.blockers = [AUTHOR];
 	await s.run();
@@ -177,10 +231,10 @@ it('applies unchanged denials only to new pages, including after an unavailable 
 	s.net.optOutStatus.relay = 500;
 	s.js.frames.push(ev({ seq: 2, rkey: 'b' }));
 	await s.run(T0 + 120000);
-	expect((await LiveQueue.load(s.d1, T0)).pending.size).toBe(1);
+	expect(tracked(s.fake)[1]).toMatchObject({ status: 'rejected', text: null, reason: 'opted_out' });
 	s.net.optOutStatus.relay = undefined;
 	await s.run(T0 + 240000);
-	expect((await LiveQueue.load(s.d1, T0)).pending.size).toBe(0);
+	expect(tracked(s.fake).every((r) => r.status === 'rejected')).toBe(true);
 	expect(s.ai.calls).toHaveLength(0);
 	expect(updates).toBe(0);
 	s.net.blockers = [];
@@ -203,36 +257,33 @@ it('does not send later calls or publish after a snapshot ages out mid-wave', as
 	expect((await budgetStatus(s.d1, T0))?.attempts).toBe(1);
 });
 
-it('pages large inputs, updates the right page and never evicts on capacity overflow', async () => {
+it('bounds large inputs and never evicts pending work on capacity overflow', async () => {
 	const s = setup();
 	s.env.MODE = 'ingest';
 	s.env.MAX_PENDING = '1000';
 	s.js.frames = Array.from({ length: 1020 }, (_, i) => ev({ seq: i + 1, did: `did:plc:a${i}`, text: `Watched this film ${'a'.repeat(2960)}` }));
 	expect((await s.run()).dropped).toBe(20);
 	expect(await getMeta(s.d1, 'dropped_pending_full')).toBe('20');
-	const pages = s.fake.query<{ bytes: number }>('SELECT length(CAST(items AS BLOB)) AS bytes FROM live_pages');
-	expect(pages.length).toBeGreaterThan(16);
-	expect(pages.every((p) => p.bytes < 200000)).toBe(true);
+	expect(tracked(s.fake)).toHaveLength(1000);
 	s.js.frames = [ev({ seq: 1021, did: 'did:plc:a333', rkey: '3post334', op: 'update' })];
 	expect((await s.run()).invalidated).toBe(1);
-	expect((await LiveQueue.load(s.d1, T0)).pending.size).toBe(999);
+	expect(tracked(s.fake)).toHaveLength(999);
 	expect((await s.run(T0 + 86400000)).expired).toBe(999);
 	expect(tracked(s.fake)).toHaveLength(0);
 });
 
-it('waits for the old version to retract before processing a replacement', async () => {
+it('keeps the old retraction even when a replacement is skipped and reported', async () => {
 	const s = setup();
 	await s.run();
 	s.net.deleteFails = 1;
 	const next = cid();
 	s.net.posts.set(s.uri, { did: AUTHOR, cid: next });
 	s.js.frames.push(ev({ seq: 2, rkey: 'a', cid: next }));
-	await s.run(T0 + 120000);
+	expect((await s.run(T0 + 120000)).droppedRecreate).toBe(1);
 	expect(s.ai.calls).toHaveLength(2);
-	expect((await LiveQueue.load(s.d1, T0)).pending.get(s.uri)?.cid).toBe(next);
-	const r = await s.run(T0 + 360000);
-	expect(r).toMatchObject({ published: 1, retracted: 1 });
-	expect(tracked(s.fake)[0].cid).toBe(next);
+	expect(tracked(s.fake)[0]).toMatchObject({ cid: s.version, status: 'retract' });
+	expect(await s.run(T0 + 360000)).toMatchObject({ published: 0, retracted: 1 });
+	expect(tracked(s.fake)).toHaveLength(0);
 });
 
 it('drains 1,860 old pending rows without losing stage, retry or replay state', async () => {
@@ -249,21 +300,19 @@ it('drains 1,860 old pending rows without losing stage, retry or replay state', 
 	expect(tracked(s.fake).filter((r) => r.status === 'rejected')).toHaveLength(1861);
 });
 
-it('supports paused rollback of both unprocessed pages and dedup keys without overwriting existing rows', async () => {
-	const s = setup();
-	s.ai.b.review = 0;
-	await s.run();
-	s.ai.b.review = 1;
-	s.env.AI_MAX_CALLS_PER_RUN = '1';
-	s.js.frames.push(ev({ seq: 2, rkey: 'b' }));
-	await s.run(T0 + 120000);
-	const restore = readFileSync(join(import.meta.dirname, '../ops/restore-pages.sql'), 'utf8');
-	s.fake.sqlite.exec(restore);
-	expect(s.fake.query('SELECT rkey, did, status, stage, sentiment, updated_at FROM posts ORDER BY rkey')).toEqual([
-		{ rkey: 'a', did: AUTHOR, status: 'rejected', stage: 0, sentiment: null, updated_at: T0 },
-		{ rkey: 'b', did: AUTHOR, status: 'pending', stage: 1, sentiment: 80, updated_at: T0 - 60000 }
-	]);
-	expect(() => s.fake.sqlite.exec(restore)).toThrow(/UNIQUE/);
-	s.fake.sqlite.exec('DELETE FROM live_pages');
-	expect(tracked(s.fake)).toHaveLength(2);
+it('refreshes a 95-second-old cache before work and fails closed if that refresh fails', async () => {
+	for (const unavailable of [false, true]) {
+		const s = setup();
+		s.env.MODE = 'ingest';
+		await s.run();
+		s.env.MODE = 'live';
+		if (unavailable) s.net.optOutStatus.relay = 500;
+		let now = T0 + 95000;
+		const original = s.ai.run.bind(s.ai);
+		s.ai.run = async (...args) => { now += 6000; return original(...args); };
+		const result = await runOnce(s.env, { ai: s.ai, fetch: s.fetch, jetstream: s.js, now: () => now, log: () => {} });
+		expect(result.optOut).toMatchObject(unavailable ? { available: false } : { available: true, refreshed: true });
+		expect(s.ai.calls).toHaveLength(unavailable ? 0 : 2);
+		expect(result.published).toBe(unavailable ? 0 : 1);
+	}
 });

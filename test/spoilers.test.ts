@@ -187,6 +187,7 @@ describe('fallback classification', () => {
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
 		s.fake.beforeStatement = (sql) => {
 			if (sql.includes('posts_missing_spoilers')) {
+				s.fake.beforeStatement = undefined;
 				s.fake.sqlite.exec("INSERT INTO budget_month (month, disabled) VALUES ('backfill', 1)");
 			}
 		};

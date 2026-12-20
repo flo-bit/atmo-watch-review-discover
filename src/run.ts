@@ -32,7 +32,6 @@ import { POINTS_DELETE, POINTS_CREATE, POINTS_UPDATE, availablePoints, cleanupPo
 import { resolveMovie, splitTitleYear } from './tmdb';
 import { mentionRkey, utcDay } from './util';
 import { type OptOuts, denyStatements, loadOptOuts } from './optout';
-import { LiveQueue, type Pending, PENDING_TTL_MS, TOMBSTONE_TTL_MS } from './queue';
 import type { WorkKey } from './budget';
 
 /** Runs every 2 minutes. Everything below fits well inside one interval. */
@@ -46,6 +45,8 @@ const FLUSH_EVENTS = 40_000;
 const FLUSH_MS = 15_000;
 const MAX_ATTEMPTS = 4;
 const WAVE_SIZE = 50;
+const PENDING_TTL_MS = 24 * 3600_000;
+const TOMBSTONE_TTL_MS = 6 * 3600_000;
 const ATTEMPT_LOG_TTL_MS = 70 * 86_400_000;
 const LOGINS_PER_DAY = 50;
 const RETRACT_PER_RUN = 100;
@@ -68,6 +69,7 @@ export interface RunReport {
 	candidates?: number;
 	invalidated?: number;
 	dropped?: number;
+	droppedRecreate?: number;
 	expired?: number;
 	recovered?: number;
 	ai?: Record<string, number>;
@@ -90,7 +92,7 @@ interface Ctx {
 	log: (event: Record<string, unknown>) => void;
 	report: RunReport;
 	session?: Session | null;
-	queue: LiveQueue;
+	applied: Set<string>;
 	/** Loaded once per invocation; null when the sets are unavailable (fail closed). */
 	optOuts?: OptOuts | null;
 }
@@ -119,7 +121,7 @@ export async function runOnce(env: Env, deps: Deps = {}): Promise<RunReport> {
 	const ctx: Ctx = {
 		db,
 		cfg,
-		queue: new LiveQueue(),
+		applied: new Set(),
 		now,
 		start,
 		token,
@@ -141,13 +143,10 @@ export async function runOnce(env: Env, deps: Deps = {}): Promise<RunReport> {
 			return ctx.report;
 		}
 		await processRetractions(ctx);
-		ctx.queue = await LiveQueue.load(db, now());
 		await recoverWave(ctx);
-		if (ctx.queue.expired) ctx.report.expired = ctx.queue.expired;
+		ctx.applied = new Set(JSON.parse(await getMeta(db, 'optout_applied') ?? '[]'));
 		const jetstream = deps.jetstream ?? workersJetstream(cfg.jetstreamUrl);
 		await ingest(ctx, jetstream);
-		// A failed transaction may have left uncommitted changes in our page cache.
-		if (ctx.report.stopped === 'flush_failed') return ctx.report;
 		// Opt-outs after ingest, so candidates stored this run are covered too. Without the
 		// sets, nothing below spends AI, publishes or updates records; retractions continue.
 		const optOuts = cfg.mode === 'dry-run' || cfg.mode === 'live' || (cfg.mode === 'ingest' && cfg.publisher) ? await applyOptOuts(ctx) : null;
@@ -212,23 +211,15 @@ function canProcess(ctx: Ctx): boolean {
 /** Only a committed apply advances the baseline. Journal a changed denial set with
  * the cache so a crash followed by another refresh cannot erase retraction work. */
 async function applyOptOuts(ctx: Ctx): Promise<OptOuts | null> {
-	const { db, queue } = ctx;
+	const { db } = ctx;
 	let toRetract = 0, dropped = 0;
 	try {
-		let applied = new Set<string>(JSON.parse(await getMeta(db, 'optout_applied') ?? '[]'));
+		let applied = ctx.applied;
 		const changed = (deny: Set<string>) => deny.size !== applied.size || [...deny].some((d) => !applied.has(d));
 		const apply = async (deny: Set<string>, due: boolean) => {
 			const now = ctx.now();
 			const added = [...deny].filter((d) => !applied.has(d));
 			const stmts = added.length ? denyStatements(db, JSON.stringify(added), now) : [];
-			// Compact pages can contain new arrivals even for unchanged denials.
-			for (const row of queue.pending.values()) {
-				if (deny.has(row.did)) {
-					queue.reject(row, now);
-					dropped++;
-				}
-			}
-			stmts.push(...queue.changes(db));
 			if (changed(deny)) stmts.push(setMeta(db, 'optout_applied', JSON.stringify([...deny])));
 			if (due) stmts.push(db.prepare("DELETE FROM meta WHERE key = 'optout_due'"));
 			if (stmts.length) {
@@ -249,7 +240,7 @@ async function applyOptOuts(ctx: Ctx): Promise<OptOuts | null> {
 			staged = changed(sets.deny);
 			if (staged) stmts.push(setMeta(db, 'optout_due', JSON.stringify([...sets.deny])));
 			await db.batch(stmts);
-		});
+		}, Math.max(0, ctx.start + WORK_DEADLINE_MS - ctx.now()));
 		if (!res.ok) {
 			ctx.log({ event: 'optout_unavailable', reason: res.reason });
 			ctx.report.optOut = { available: false, reason: res.reason };
@@ -265,14 +256,30 @@ async function applyOptOuts(ctx: Ctx): Promise<OptOuts | null> {
 	}
 }
 
-/** Filter in memory, paging past skipped authors so they cannot starve the queue. */
-async function eligible(ctx: Ctx, sql: string, limit: number, ...args: number[]): Promise<PostRow[]> {
-	const rows: PostRow[] = [];
-	const page = Math.max(50, limit);
-	for (let offset = 0; rows.length < limit; offset += page) {
-		const { results } = await ctx.db.prepare(`${sql}, uri LIMIT ? OFFSET ?`).bind(...args, page, offset).all<PostRow>();
-		for (const r of results) if (!ctx.optOuts!.skip.has(r.did)) rows.push(r);
-		if (results.length < page) break;
+/** One indexed window per queue per tick. When skipped or delayed rows fill it,
+ * resume beyond them next tick. A cursor only changes priority, never ownership. */
+async function eligible(ctx: Ctx, name: string, sql: string, limit: number, ...args: (number | string)[]): Promise<PostRow[]> {
+	const { db } = ctx;
+	const key = `scan:${name}`;
+	const cursor = await getMeta(db, key);
+	const newest = name === 'pending';
+	const time = newest ? 'event_ms' : 'updated_at';
+	const direction = newest ? 'DESC' : 'ASC';
+	if (cursor) {
+		sql += ` AND (${time}, uri) ${newest ? '<' : '>'} (?, ?)`;
+		args.push(...JSON.parse(cursor));
+	}
+	const size = Math.max(100, limit);
+	const { results } = await db.prepare(`${sql} ORDER BY ${time} ${direction}, uri ${direction} LIMIT ?`)
+		.bind(...args, size).all<PostRow>();
+	const now = ctx.now();
+	const rows = results.filter((r) => !ctx.optOuts!.skip.has(r.did) &&
+		(name !== 'pending' && name !== 'publishing' || r.next_at <= now));
+	if (results.length === size && rows.length < limit) {
+		const last = results[results.length - 1];
+		await commitProgress(ctx, [setMeta(db, key, JSON.stringify([last[time], last.uri]))]);
+	} else if (cursor) {
+		await commitProgress(ctx, [db.prepare('DELETE FROM meta WHERE key = ?1').bind(key)]);
 	}
 	return rows.slice(0, limit);
 }
@@ -397,28 +404,40 @@ async function flush(ctx: Ctx, batch: Batch): Promise<boolean> {
 	try {
 		const touched = [...new Set([...batch.invalidations, ...batch.candidates.keys()])];
 		const existing = await existingUris(db, touched);
-		const { queue } = ctx;
 		const stmts: D1PreparedStatement[] = [fence(db, ctx.token, nowMs)];
 		// Invalidations and superseded versions first, independent of pending capacity.
 		let invalidated = 0;
 		for (const uri of batch.invalidations) {
-			if (queue.remove(uri) || existing.has(uri)) invalidated++;
-			if (existing.has(uri)) stmts.push(...invalidateStatements(db, uri, nowMs));
+			if (!existing.has(uri)) continue;
+			invalidated++;
+			stmts.push(...invalidateStatements(db, uri, nowMs));
 		}
 		for (const c of batch.candidates.values()) {
-			queue.remove(c.uri, c.cid);
 			if (existing.has(c.uri) && !batch.invalidations.has(c.uri)) stmts.push(...invalidateStatements(db, c.uri, nowMs, c.cid));
 		}
-		// The old indexed queue remains readable until it drains, including stage-2 retries.
-		let room = batch.candidates.size > 0 ? cfg.maxPending - queue.pending.size - (await pendingCount(db)) : 0;
+		let room = batch.candidates.size > 0 ? cfg.maxPending - await pendingCount(db) : 0;
 		let dropped = 0;
+		const firstInsert = stmts.length;
 		for (const c of batch.candidates.values()) {
-			if (queue.has(c.uri) || (existing.get(c.uri) === c.cid && !batch.invalidations.has(c.uri))) continue;
+			if (existing.get(c.uri) === c.cid && !batch.invalidations.has(c.uri)) continue;
 			if (c.eventMs < nowMs - PENDING_TTL_MS) {
 				ctx.report.expired = (ctx.report.expired ?? 0) + 1;
-			} else if (room <= 0 || !queue.add(c)) dropped++;
-			else room--;
+				continue;
+			}
+			// No delta will revisit an unchanged denial. Never store that author's
+			// text, even if we crash before refresh or the sources are unavailable.
+			const denied = ctx.applied.has(c.did);
+			if (!denied && room <= 0) {
+				dropped++;
+				continue;
+			}
+			if (!denied) room--;
+			stmts.push(db.prepare(`INSERT INTO posts (uri, did, rkey, cid, status, text, link_title, subject_created_at, event_ms, updated_at, reason)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (uri) DO NOTHING`)
+				.bind(c.uri, c.did, c.rkey, c.cid, denied ? 'rejected' : 'pending', denied ? null : c.text,
+					denied ? null : c.linkTitle, c.subjectCreatedAt, c.eventMs, nowMs, denied ? 'opted_out' : null));
 		}
+		const afterInserts = stmts.length;
 		if (dropped > 0) stmts.push(addMetaCount(db, 'dropped_pending_full', dropped));
 		stmts.push(
 			db
@@ -426,10 +445,13 @@ async function flush(ctx: Ctx, batch: Batch): Promise<boolean> {
 					`INSERT INTO checkpoint (id, seq, updated_at) VALUES (1, ?1, ?2)
 					 ON CONFLICT (id) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at`
 				)
-				.bind(batch.lastSeq, nowMs),
-			...queue.changes(db)
+				.bind(batch.lastSeq, nowMs)
 		);
-		await db.batch(stmts);
+		const committed = await db.batch(stmts);
+		// As on the deployed version, an older association awaiting deletion owns
+		// the URI. Report the skipped recreate rather than overwrite its retraction.
+		const conflicts = committed.slice(firstInsert, afterInserts).filter((r) => !r.meta.changes).length;
+		if (conflicts) ctx.report.droppedRecreate = (ctx.report.droppedRecreate ?? 0) + conflicts;
 		if (dropped) ctx.report.dropped = (ctx.report.dropped ?? 0) + dropped;
 		ctx.report.events = (ctx.report.events ?? 0) + batch.events;
 		ctx.report.candidates = (ctx.report.candidates ?? 0) + batch.candidates.size;
@@ -448,22 +470,9 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 	const { db, cfg } = ctx;
 	const stats: Record<string, number> = {};
 	ctx.report.ai = stats;
-	const { queue } = ctx;
-	const now = ctx.now();
-	const legacy = await eligible(ctx,
-		`SELECT * FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending' AND next_at <= ?1 AND event_ms >= ?2
-		 ORDER BY event_ms DESC`, cfg.candidatesPerRun, now, now - PENDING_TTL_MS);
-	const fresh = [...queue.pending.values()].filter((r) => r.next_at <= now && r.event_ms >= now - PENDING_TTL_MS && !ctx.optOuts!.skip.has(r.did));
-	// A recreated URI waits for any old remote version to finish retracting.
-	const rows: Pending[] = [...legacy];
-	fresh.sort((a, b) => b.event_ms - a.event_ms);
-	for (let i = 0, n = 0; i < fresh.length && n < cfg.candidatesPerRun; i += cfg.candidatesPerRun) {
-		const chunk = fresh.slice(i, i + cfg.candidatesPerRun);
-		const blocked = await existingUris(db, chunk.map((r) => r.uri));
-		for (const row of chunk) if (!blocked.has(row.uri)) { rows.push(row); n++; }
-	}
-	rows.sort((a, b) => b.event_ms - a.event_ms);
-	rows.splice(cfg.candidatesPerRun);
+	const rows = await eligible(ctx, 'pending',
+		`SELECT * FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending' AND event_ms >= ?`,
+		cfg.candidatesPerRun, ctx.now() - PENDING_TTL_MS);
 	// Persist each wave before advancing. Results only apply while the same CID is pending.
 	const aiCfg = cfg.ai!;
 	const maxCalls = aiCfg.maxCallsPerRun;
@@ -471,7 +480,7 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 	let calls = 0;
 	let active = rows.filter((r) => r.text !== null);
 	const stmts: D1PreparedStatement[] = [];
-	const reject = (r: Pending, reason: string) => {
+	const reject = (r: PostRow, reason: string) => {
 		bump(reason);
 		rejectPending(ctx, stmts, r, reason);
 	};
@@ -490,7 +499,7 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 			: { results: [], stop: null, journaled: undefined };
 		calls += wave.results.filter((r) => r.ok || (r.reason !== 'not_launched' && r.reason !== 'budget')).length;
 
-		const nextActive: Pending[] = [];
+		const nextActive: PostRow[] = [];
 		for (let i = 0; i < aiRows.length; i++) {
 			const row = aiRows[i];
 			const res = wave.results[i];
@@ -511,8 +520,7 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 				row.sentiment = res.value.sentiment;
 				row.stage = 1;
 				row.attempts = 0;
-				if (queue.pending.has(row.uri)) queue.changed(row);
-				else stmts.push(db.prepare(`UPDATE posts SET stage = 1, sentiment = ?3, attempts = 0, updated_at = ?4
+				stmts.push(db.prepare(`UPDATE posts SET stage = 1, sentiment = ?3, attempts = 0, updated_at = ?4
 					WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`).bind(row.uri, row.cid, row.sentiment, ctx.now()));
 				nextActive.push(row);
 				continue;
@@ -537,7 +545,7 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 			row.stage = 2;
 			row.attempts = 0;
 			row.spoilers = spoilerInt(res.value.spoilers);
-			if (!queue.pending.has(row.uri)) stmts.push(db.prepare(
+			stmts.push(db.prepare(
 				`UPDATE posts SET stage = 2, title = ?3, year = ?4, attempts = 0, updated_at = ?5, spoilers = ?6
 				 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`
 			).bind(row.uri, row.cid, row.title, row.year, ctx.now(), row.spoilers));
@@ -558,9 +566,7 @@ async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 			}
 			bump('matched');
 			const nextStatus = cfg.mode === 'live' ? 'publishing' : 'dry_run';
-			if (queue.remove(row.uri)) {
-				stmts.push(insertDecision(ctx, row, nextStatus, match.tmdbId));
-			} else stmts.push(
+			stmts.push(
 				db
 					.prepare(
 						`UPDATE posts SET status = ?3, tmdb_id = ?4, text = NULL, link_title = NULL, title = NULL, year = NULL, attempts = 0, next_at = 0,
@@ -609,41 +615,21 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 	return out;
 }
 
-function insertDecision(ctx: Ctx, r: Pending, status: 'pending' | 'publishing' | 'dry_run', tmdb: number | null): D1PreparedStatement {
-	const retry = status === 'pending';
-	const now = ctx.now();
-	return ctx.db.prepare(
-		`INSERT INTO posts (uri, cid, did, rkey, subject_created_at, event_ms, status, stage, sentiment, spoilers, updated_at,
-		 text, link_title, title, year, attempts, next_at, tmdb_id, reason, record_created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	).bind(r.uri, r.cid, r.did, r.rkey, r.subject_created_at, r.event_ms, status, r.sentiment, r.spoilers, now,
-		retry ? r.text : null, retry ? r.link_title : null, retry ? r.title : null, retry ? r.year : null,
-		retry ? r.attempts : 0, retry ? r.next_at : 0, tmdb, retry ? null : DECISION_VERSION, retry ? null : new Date(now).toISOString());
-}
-
-function rejectPending(ctx: Ctx, stmts: D1PreparedStatement[], row: Pending, reason: string): void {
-	if (ctx.queue.pending.has(row.uri)) return ctx.queue.reject(row, ctx.now());
+function rejectPending(ctx: Ctx, stmts: D1PreparedStatement[], row: PostRow, reason: string): void {
 	stmts.push(ctx.db.prepare(
 		`UPDATE posts SET status = 'rejected', text = NULL, link_title = NULL, title = NULL, reason = ?3, updated_at = ?4
 		 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`
 	).bind(row.uri, row.cid, reason, ctx.now()));
 }
 
-function retryPending(ctx: Ctx, stmts: D1PreparedStatement[], row: Pending): void {
+function retryPending(ctx: Ctx, stmts: D1PreparedStatement[], row: PostRow): void {
 	if (++row.attempts >= MAX_ATTEMPTS) return rejectPending(ctx, stmts, row, 'retries_exhausted');
-	row.next_at = ctx.now() + backoff(row.attempts);
-	if (!ctx.queue.pending.has(row.uri)) {
-		stmts.push(ctx.db.prepare(`UPDATE posts SET attempts = ?3, next_at = ?4, updated_at = ?4 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`)
-			.bind(row.uri, row.cid, row.attempts, row.next_at));
-	} else if (row.stage === 2) {
-		ctx.queue.remove(row.uri);
-		stmts.push(insertDecision(ctx, row, 'pending', null));
-	} else ctx.queue.changed(row);
+	stmts.push(ctx.db.prepare(`UPDATE posts SET attempts = ?3, next_at = ?4, updated_at = ?4 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`)
+		.bind(row.uri, row.cid, row.attempts, ctx.now() + backoff(row.attempts)));
 }
 
 async function commitProgress(ctx: Ctx, stmts: D1PreparedStatement[], journaled?: string): Promise<void> {
 	const { db } = ctx;
-	stmts.push(...ctx.queue.changes(db));
 	if (journaled) stmts.push(db.prepare('DELETE FROM in_flight WHERE id = ?1').bind(journaled), requireOne(db));
 	if (stmts.length) await db.batch([fence(db, ctx.token, ctx.now()), ...stmts]);
 }
@@ -659,14 +645,12 @@ async function recoverWave(ctx: Ctx): Promise<void> {
 		for (const key of work) {
 			if (interrupted.month === 'backfill') stmts.push(spoilerFailure(ctx.db, key));
 			else {
-				const row = ctx.queue.pending.get(key.uri) ?? await ctx.db.prepare("SELECT * FROM posts WHERE uri = ?1 AND status = 'pending'").bind(key.uri).first<PostRow>();
+				const row = await ctx.db.prepare("SELECT * FROM posts WHERE uri = ?1 AND status = 'pending'").bind(key.uri).first<PostRow>();
 				if (row?.cid === key.cid) retryPending(ctx, stmts, row);
 			}
 		}
 		await commitProgress(ctx, stmts, interrupted.id);
 	}
-	// Also commit expiry discovered while loading pages, even if Jetstream is idle.
-	await commitProgress(ctx, []);
 }
 
 // ---------------------------------------------------------------- spoiler retro classification
@@ -697,10 +681,13 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner, limit: number): Promise<
 		return;
 	}
 	const bump = (k: string, n = 1) => (stats[k] = (stats[k] ?? 0) + n);
-	const rows = await eligible(ctx,
-		`SELECT * FROM posts INDEXED BY posts_missing_spoilers WHERE spoilers IS NULL AND spoiler_note IS NULL
-		 AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2))
-		 ORDER BY CASE status WHEN 'publishing' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, updated_at`, limit);
+	const rows: PostRow[] = [];
+	for (const status of ['publishing', 'pending', 'published']) {
+		if (rows.length >= limit) break;
+		rows.push(...await eligible(ctx, `missing:${status}`,
+			`SELECT * FROM posts INDEXED BY posts_missing_spoilers WHERE spoilers IS NULL AND spoiler_note IS NULL
+			 AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2)) AND status = ?`, limit - rows.length, status));
+	}
 	if (rows.length === 0) return;
 
 	// Rehydrate rows without stored text, 25 per AppView request, same checks as publishing.
@@ -922,9 +909,8 @@ async function publishReady(ctx: Ctx): Promise<void> {
 		ctx.report.stopped = 'pds_backoff';
 		return;
 	}
-	const rows = await eligible(ctx,
-		`SELECT * FROM posts INDEXED BY posts_live_publishing WHERE source = 'live' AND status = 'publishing' AND next_at <= ?1 ORDER BY updated_at`,
-		cfg.publishPerRun, ctx.now());
+	const rows = await eligible(ctx, 'publishing',
+		`SELECT * FROM posts INDEXED BY posts_live_publishing WHERE source = 'live' AND status = 'publishing'`, cfg.publishPerRun);
 	if (rows.length === 0) return;
 	const session = await getSession(ctx);
 	if (!session) return;
@@ -1056,8 +1042,8 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 	ctx.report.spoilerUpdates = stats;
 	const bump = (k: string) => (stats[k] = (stats[k] ?? 0) + 1);
 	if (await writeBackoffActive(db, ctx.now())) return;
-	const rows = await eligible(ctx,
-		`SELECT * FROM posts INDEXED BY posts_spoiler_update WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL ORDER BY updated_at`,
+	const rows = await eligible(ctx, 'updates',
+		`SELECT * FROM posts INDEXED BY posts_spoiler_update WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL`,
 		cfg.spoilerUpdatesPerRun);
 	if (rows.length === 0) return;
 	const session = await getSession(ctx);
@@ -1197,7 +1183,7 @@ async function shutdownRetract(ctx: Ctx): Promise<void> {
 
 async function cleanup(ctx: Ctx): Promise<void> {
 	const nowMs = ctx.now();
-	await ctx.db.batch([
+	const [expired] = await ctx.db.batch([
 		ctx.db.prepare("DELETE FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending' AND event_ms < ?1").bind(nowMs - PENDING_TTL_MS),
 		ctx.db
 			// Historical tombstones still guard against replays.
@@ -1207,4 +1193,5 @@ async function cleanup(ctx: Ctx): Promise<void> {
 		ctx.db.prepare("DELETE FROM meta WHERE key LIKE 'logins:%' AND key < ?1").bind(`logins:${utcDay(nowMs - 2 * 86_400_000)}`),
 		cleanupPointsStatement(ctx.db, nowMs)
 	]);
+	if (expired.meta.changes) ctx.report.expired = (ctx.report.expired ?? 0) + expired.meta.changes;
 }

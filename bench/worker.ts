@@ -6,12 +6,20 @@ import { postUri } from '../src/util';
 function meter(db: D1Database) {
 	const totals = { read: 0, written: 0, statements: 0 };
 	const groups: Record<string, number[]> = {};
+	const queues: Record<string, { queries: number; read: number; peak: number }> = {};
 	function count(sql: string, result: D1Result) {
 		const { rows_read, rows_written } = result.meta;
 		if (![rows_read, rows_written].every(Number.isFinite)) throw new Error('D1 metrics unavailable');
 		totals.statements++;
 		totals.read += rows_read;
 		totals.written += rows_written;
+		const index = sql.match(/SELECT \* FROM posts INDEXED BY (posts_\w+)/)?.[1];
+		if (index) {
+			const q = queues[index] ??= { queries: 0, read: 0, peak: 0 };
+			q.queries++;
+			q.read += rows_read;
+			q.peak = Math.max(q.peak, rows_read);
+		}
 		const group = sql.trim().replace(/\s+/g, ' ').split(' ').slice(0, 3).join(' ');
 		const g = groups[group] ??= [0, 0];
 		g[0] += rows_read;
@@ -23,7 +31,7 @@ function meter(db: D1Database) {
 		run: async () => count(sql, await stmt.run()), all: async () => count(sql, await stmt.all()),
 		first: async () => count(sql, await stmt.all()).results[0] ?? null
 	});
-	return { totals, groups, binding: {
+	return { totals, groups, queues, binding: {
 		prepare: (sql) => wrap(sql, db.prepare(sql)),
 		batch: async (statements) => (await db.batch(statements.map((s) => s.stmt))).map((r, i) => count(statements[i].sql, r))
 	} };
@@ -48,7 +56,17 @@ async function seed(db, scenario, runs) {
 		db.prepare("INSERT INTO budget_month(month,reserved_pico) VALUES ('backfill',9999999999999),('2026-12',2000000000000)")
 	]);
 	if (scenario === 'cutover') await seedRows(1860, fields, `'at://did:plc:old/app.bsky.feed.post/'||i,'did:plc:old',i,'oldcid000','pending','live','2026',${T0-3600000}+i,0,NULL,'Just watched Paddington 2, loved the film'`).run();
-	if (legacyExpiry) await seedRows(180*18, fields, `'at://did:plc:prior/app.bsky.feed.post/'||i,'did:plc:prior',i,'priorcid','rejected','live','2026',0,${T0-6*3600000-1}+(i/18)*${tick},NULL,NULL`).run();
+	if (scenario === 'skipped') {
+		// The same timestamp and same unknown DID force the tie-break seek.
+		const skipped = (n, key, status, spoilers) => seedRows(n, fields,
+			`'at://${did(200000)}/app.bsky.feed.post/${key}'||i,'${did(200000)}',i,'bafyreiunknown','${status}','live','2026',${T0},${T0},${spoilers},NULL`);
+		await db.batch([
+			skipped(1860, 'pending', 'pending', 0), skipped(5000, 'publishing', 'publishing', 0),
+			skipped(5000, 'missing', 'published', 'NULL'), skipped(5000, 'update', 'published', 1),
+			db.prepare("UPDATE budget_month SET reserved_pico = 0 WHERE month = 'backfill'")
+		]);
+	}
+	if (!COMPACT || scenario === 'cutover') await seedRows(180*18, fields, `'at://did:plc:prior/app.bsky.feed.post/'||i,'did:plc:prior',i,'priorcid','rejected','live','2026',0,${T0-6*3600000-1}+(i/18)*${tick},NULL,NULL`).run();
 	else await db.batch(range(3).map((p) => db.prepare("INSERT INTO live_pages VALUES (?, 'seen', ?)").bind(p+1, JSON.stringify(range(1080).map((j) => {
 		const i = p*1080+j;
 		return { uri: postUri(did(i+500000), 'prior'), cid: 'bafyrei'+'x'.repeat(52), until: T0-1+Math.floor(i/18)*tick };
@@ -60,7 +78,7 @@ export default { async fetch(req, { DB }) {
 	const url = new URL(req.url);
 	const scenario = url.pathname.slice(1);
 	const peak = scenario === 'peak';
-	const runs = scenario === 'steady' ? Number(url.searchParams.get('runs')) : peak ? 4 : 12;
+	const runs = scenario === 'steady' ? Number(url.searchParams.get('runs')) : peak ? 4 : scenario === 'skipped' ? 3 : 12;
 	const run = Number(url.searchParams.get('run'));
 	if (run === 0) {
 		await seed(DB, scenario, runs);
@@ -68,8 +86,9 @@ export default { async fetch(req, { DB }) {
 		state.net.prefs = range(3050).map((i) => [did(i+100000),'self',{ scope: { $type:'#globalScope' }, preferences:{ inference:{ allow:false } } }]);
 		state.net.relayExtra = range(227).map((i) => did(i+200000));
 	}
-	const { totals, groups, binding, net, fetch, summary } = state;
+	const { totals, groups, queues, binding, net, fetch, summary } = state;
 	const env = baseEnv(binding, { AI_MONTHLY_LIMIT_MICRO_USD:'8000000', BACKFILL_LIMIT_MICRO_USD:'10000000', SPOILER_RETRO_PER_RUN:'300', SPOILER_UPDATES_PER_RUN:'20', CANDIDATES_PER_RUN:'100', AI_MAX_CALLS_PER_RUN:'200' });
+	if (scenario === 'skipped') env.AI_MAX_CALLS_PER_RUN = '400';
 	let seq = state.seq;
 	{
 		const now = T0 + run*tick;
@@ -77,7 +96,7 @@ export default { async fetch(req, { DB }) {
 		net.snapshotCursor = 1+Math.floor(run/30);
 		if (run % 12 === 5) net.blockers.push(did(300000+run));
 		const frames = [];
-		const n = peak ? 240 : candidates(run+1)-candidates(run);
+		const n = scenario === 'skipped' ? 0 : peak ? 240 : candidates(run+1)-candidates(run);
 		const timeMs = now-10000;
 		for (let j = 0; j < n; j++) {
 			const i = (peak ? run*240 : candidates(run)) + j;
@@ -88,7 +107,7 @@ export default { async fetch(req, { DB }) {
 		}
 		if (run % 12 === 6) frames.push(ev({ seq: ++seq, op:'delete', did:did(600000), rkey:'gone', timeMs }));
 		if (run % 12 === 7) frames.push(ev({ seq: ++seq, op:'update', did:did(0), rkey:'post', timeMs }));
-		const count = peak ? 60000 : 5000;
+		const count = scenario === 'skipped' ? 0 : peak ? 60000 : 5000;
 		while (frames.length < count) frames.push(ev({ seq: ++seq, op: frames.length%20===0 ? 'delete':'create', text:'nice weather', timeMs }));
 		const ai = { run: async (model, input, options) => {
 			summary.calls++;
@@ -106,6 +125,6 @@ export default { async fetch(req, { DB }) {
 	// Out-of-band checks after the meter: work retained and total billed holds must agree too.
 	const spend = await DB.prepare("SELECT reserved_pico, attempts FROM budget_month WHERE month = '2026-12'").first();
 	let pending = await DB.prepare("SELECT count(*) AS n FROM posts WHERE status = 'pending'").first('n');
-	if (!OLD) pending += await DB.prepare("SELECT coalesce(sum(json_array_length(items)),0) AS n FROM live_pages WHERE kind = 'pending'").first('n');
-	return Response.json({ runs, ...summary, pending, ...spend, ...totals, topReads:top(0), topWrites:top(1) });
+	if (COMPACT) pending += await DB.prepare("SELECT coalesce(sum(json_array_length(items)),0) AS n FROM live_pages WHERE kind = 'pending'").first('n');
+	return Response.json({ runs, ...summary, pending, ...spend, ...totals, queues, topReads:top(0), topWrites:top(1) });
 } };

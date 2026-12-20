@@ -352,7 +352,8 @@ function stale(timeUs: number, nowMs: number): boolean {
  */
 export async function loadOptOuts(
 	db: D1Database, src: OptOutSources, fetcher: typeof fetch, nowMs: number,
-	save?: (stmt: D1PreparedStatement, sets: OptOuts) => Promise<void>
+	save?: (stmt: D1PreparedStatement, sets: OptOuts) => Promise<void>,
+	workWindowMs = 0
 ): Promise<OptOutLoad> {
 	const scope = JSON.stringify(src);
 	let cache: Cache | null = null;
@@ -366,7 +367,9 @@ export async function loadOptOuts(
 	} catch {
 		cache = null;
 	}
-	if (cache && nowMs - cache.at < REFRESH_MS && nowMs >= cache.at && !stale(cache.timeUs, nowMs)) {
+	// A late refresh on the previous tick must not leave the current run with
+	// just a few seconds. Refresh early, never extend the lifetime of either source.
+	if (cache && nowMs + workWindowMs < cache.at + REFRESH_MS && nowMs >= cache.at && !stale(cache.timeUs, nowMs + workWindowMs)) {
 		return { ok: true, sets: build(cache, nowMs, false) };
 	}
 	// Every request of this refresh also stops at one shared deadline.
