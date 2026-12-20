@@ -12,8 +12,8 @@
  *
  * A load is all or nothing. Any failure, truncated listing, stale snapshot or oversized set
  * returns `ok: false`, and callers then do no AI, publishing or record updates (fail closed).
- * The computed sets are cached in one D1 meta row for REFRESH_MS, so both crons share them,
- * and the full snapshot export is downloaded only when Alluvium publishes a new snapshot.
+ * The computed sets are cached in one D1 meta row for REFRESH_MS. The full snapshot
+ * export is downloaded only when Alluvium publishes a new snapshot.
  */
 
 export const PREF_COLLECTION = 'community.lexicon.preference.ai';
@@ -21,7 +21,7 @@ const POST_COLLECTION = 'app.bsky.feed.post';
 const CACHE_KEY = 'optout_cache';
 /**
  * Sets are reused for this long, then reloaded. A main run (every 2 minutes) therefore
- * reloads blocks and the relay listing each time, and the odd-minute job reuses its result.
+ * reloads blocks and the relay listing each time.
  */
 export const REFRESH_MS = 100_000;
 /** Alluvium builds hourly and reports itself unhealthy after 3 h. */
@@ -427,14 +427,15 @@ export function denyStatements(db: D1Database, denyJson: string, nowMs: number):
 	return [
 		db
 			.prepare(
-				`UPDATE posts SET status = 'retract', text = NULL, link_title = NULL, title = NULL, attempts = 0, next_at = 0, claim = NULL,
+				`UPDATE posts INDEXED BY posts_did_status SET status = 'retract', text = NULL, link_title = NULL, title = NULL, attempts = 0, next_at = 0,
 				 write_state = NULL, reason = 'opted_out', updated_at = ?2
-				 WHERE ${inDeny} AND (status = 'published' OR (status = 'publishing' AND (write_state IS NOT NULL OR attempts > 0)))`
+				 WHERE ${inDeny} AND status IN ('published', 'publishing')
+				 AND (status = 'published' OR write_state IS NOT NULL OR attempts > 0)`
 			)
 			.bind(denyJson, nowMs),
 		db
 			.prepare(
-				`UPDATE posts SET status = 'rejected', text = NULL, link_title = NULL, title = NULL, claim = NULL, write_state = NULL,
+				`UPDATE posts INDEXED BY posts_did_status SET status = 'rejected', text = NULL, link_title = NULL, title = NULL, write_state = NULL,
 				 reason = 'opted_out', updated_at = ?2
 				 WHERE ${inDeny} AND status IN ('pending', 'dry_run', 'publishing')`
 			)

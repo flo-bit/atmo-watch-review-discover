@@ -1,4 +1,4 @@
-import { MODELS, type ModelKey, type Pool, type Reservation, actualPico, markFailed, releaseUnlaunched, reserve, reserveMany, settle, settleStatements, worstCasePico } from './budget';
+import { MODELS, type ModelKey, type Pool, type Settlement, actualPico, reserveMany, settleMany, worstCasePico } from './budget';
 import type { AiConfig } from './config';
 import { normalizeText, utf8Bytes } from './util';
 
@@ -56,10 +56,6 @@ export function buildState(text: string, linkTitle: string | null): string {
 	return state;
 }
 
-export type AiCall<T> =
-	| { ok: true; value: T }
-	| { ok: false; reason: 'budget' | 'db_error' | 'invalid_hold' | 'error' | 'invalid_response' | 'gateway_cap' };
-
 /**
  * Gateway spend-limit or rate-limit refusals (HTTP 429, "spend"/"budget"/"limit" errors).
  * These stop all AI work for the run so a capped gateway is not hit repeatedly.
@@ -67,81 +63,6 @@ export type AiCall<T> =
 export function isGatewayCapError(e: unknown): boolean {
 	const msg = String(e instanceof Error ? e.message : e).toLowerCase();
 	return /\b429\b|too many requests|spend|budget|rate.?limit|capped|quota/.test(msg);
-}
-
-/**
- * One AI attempt: reserve the worst-case cost first, call once with gateway retries off,
- * then settle. The hold is only reduced when the response is fully valid and reports a
- * strictly positive integer token count. Anything else keeps the full hold.
- */
-async function guardedRun<T>(
-	db: D1Database,
-	ai: AiRunner,
-	cfg: AiConfig,
-	leaseToken: string,
-	model: ModelKey,
-	input: Record<string, unknown>,
-	parse: (out: unknown) => T | null,
-	nowMs: number,
-	pool: Pool
-): Promise<AiCall<T>> {
-	const body = JSON.stringify(input);
-	const holdPico = worstCasePico(model, utf8Bytes(body));
-	const res = await reserve(db, {
-		model,
-		holdPico,
-		leaseToken,
-		nowMs,
-		pool,
-		poolLimitPico: pool === 'live' ? cfg.monthlyLimitPico : cfg.backfillLimitPico,
-		// Backfill may only use the window left after a full live month.
-		windowCapPico: pool === 'live' ? cfg.windowLimitPico : Math.max(0, cfg.windowLimitPico - cfg.monthlyLimitPico)
-	});
-	if (!res.ok) return { ok: false, reason: res.reason as 'budget' | 'db_error' | 'invalid_hold' };
-	let out: unknown;
-	try {
-		out = await ai.run(MODELS[model].id, input, {
-			gateway: {
-				id: cfg.gatewayId,
-				skipCache: true,
-				collectLog: false,
-				requestTimeoutMs: AI_TIMEOUT_MS,
-				retries: { maxAttempts: 1 },
-				metadata: { app: 'review-discovery' }
-			},
-			signal: AbortSignal.timeout(AI_TIMEOUT_MS + 5_000)
-		});
-	} catch (e) {
-		await markFailed(db, res.id).catch(() => {});
-		return { ok: false, reason: isGatewayCapError(e) ? 'gateway_cap' : 'error' };
-	}
-	const value = parse(out);
-	const tokens = (out as { usage?: { input_tokens?: unknown } } | null)?.usage?.input_tokens;
-	const validUsage = typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0;
-	// Billed cost above the hold means the hold assumptions were wrong. Checked even when the
-	// answers are malformed. usage.passes is not a cost signal and is ignored.
-	if (validUsage && actualPico(model, tokens) > res.holdPico) {
-		try {
-			await settle(db, res, actualPico(model, tokens), false);
-		} catch {
-			// Could not record the overrun: the full hold is still reserved. Try to at least disable the pool.
-			await db.prepare('UPDATE budget_month SET disabled = 1 WHERE month = ?1').bind(res.month).run().catch(() => {});
-		}
-		// Stop AI work for this run either way.
-		return { ok: false, reason: 'db_error' };
-	}
-	if (value === null || !validUsage) {
-		// Unknown or unusable billing: keep the full hold, never release.
-		await markFailed(db, res.id).catch(() => {});
-		return { ok: false, reason: 'invalid_response' };
-	}
-	try {
-		await settle(db, res, actualPico(model, tokens), cfg.releaseUnused);
-	} catch {
-		// Settlement state unknown: the full hold is still reserved. Stop AI work this run.
-		return { ok: false, reason: 'db_error' };
-	}
-	return { ok: true, value };
 }
 
 function limits(cfg: AiConfig, pool: Pool) {
@@ -161,11 +82,11 @@ export type WaveResult =
 	| { ok: false; reason: 'budget' | 'db_error' | 'error' | 'invalid_response' | 'gateway_cap' | 'not_launched' };
 
 /**
- * Run one wave of AI calls with bounded concurrency and three D1 batches in total:
+ * Run one wave of AI calls with bounded concurrency and two D1 batches in total:
  * reserve all holds, run calls (at most `concurrency` at once), then settle or fail all.
  *
  * - Every hold is reserved before any call starts; denied tasks are never called.
- * - A gateway cap error, an over-hold cost or a pool budget denial stops launching more
+ * - A gateway cap error or an over-hold cost stops launching more
  *   calls. Holds of tasks that were never launched are released (provably unspent).
  * - Launched calls keep their full hold on errors, timeouts, missing or invalid usage, or
  *   invalid answers. Cost above the hold disables the pool.
@@ -184,12 +105,12 @@ export async function runWave(
 	const inputs = tasks.map((t) => (t.model === 'clefFlash' ? clefInput(t.state) : t.model === 'spoilers' ? spoilerInput(t.state) : clairicInput(t.state)));
 	/** Billing model for each task. */
 	const billed = (i: number): ModelKey => (tasks[i].model === 'clefFlash' ? 'clefFlash' : 'clairicFlash');
-	const lim = limits(cfg, pool);
 	const holds = await reserveMany(
 		db,
-		tasks.map((_, i) => ({ model: billed(i), holdPico: worstCasePico(billed(i), utf8Bytes(JSON.stringify(inputs[i]))), leaseToken, nowMs, ...lim }))
+		{ leaseToken, nowMs, ...limits(cfg, pool) },
+		tasks.map((_, i) => ({ model: billed(i), holdPico: worstCasePico(billed(i), utf8Bytes(JSON.stringify(inputs[i]))) }))
 	);
-	const results: WaveResult[] = holds.map((h) => (h.ok ? { ok: false, reason: 'not_launched' } : { ok: false, reason: h.reason === 'db_error' ? 'db_error' : 'budget' }));
+	const results: WaveResult[] = holds.map((h) => ({ ok: false, reason: h.ok ? 'not_launched' : h.reason }));
 	let stop: 'gateway_cap' | 'db_error' | 'budget' | null = holds.some((h) => !h.ok && h.reason === 'db_error')
 		? 'db_error'
 		: holds.some((h) => !h.ok)
@@ -215,52 +136,37 @@ export async function runWave(
 		const h = holds[i];
 		return h.ok && typeof t === 'number' && Number.isSafeInteger(t) && actualPico(billed(i), t) > h.holdPico;
 	};
-	const record = (i: number, out: unknown) => {
-		outcomes.push({ i, out });
-		if (overHold(i, out)) stop = 'db_error';
-	};
-	let next = 0;
-	const worker = async () => {
-		for (;;) {
-			if (stop === 'gateway_cap' || stop === 'db_error') return;
-			const i = next++;
-			if (i >= tasks.length) return;
-			if (!holds[i].ok) continue;
-			if (launched.has(i)) continue;
-			launched.add(i);
-			try {
-				record(i, await callModel(i));
-			} catch (error) {
-				outcomes.push({ i, error });
-				if (isGatewayCapError(error)) stop = 'gateway_cap';
-			}
+	const launch = async (i: number) => {
+		launched.add(i);
+		try {
+			const out = await callModel(i);
+			outcomes.push({ i, out });
+			if (overHold(i, out)) stop = 'db_error';
+		} catch (error) {
+			outcomes.push({ i, error });
+			if (isGatewayCapError(error)) stop = 'gateway_cap';
 		}
 	};
-	// One probe call first, so a capped or failing gateway costs one refused call, not
-	// `concurrency` of them. Then the rest run concurrently.
+	// Probe once so a capped gateway costs one refusal, then share a cursor.
 	const firstOk = holds.findIndex((h) => h.ok);
-	if (firstOk >= 0) {
-		next = firstOk;
-		await (async () => {
+	if (firstOk >= 0) await launch(firstOk);
+	let next = firstOk + 1;
+	const worker = async () => {
+		while (next < tasks.length && stop !== 'gateway_cap' && stop !== 'db_error') {
 			const i = next++;
-			launched.add(i);
-			try {
-				record(i, await callModel(i));
-			} catch (error) {
-				outcomes.push({ i, error });
-				if (isGatewayCapError(error)) stop = 'gateway_cap';
-			}
-		})();
-	}
+			if (holds[i].ok) await launch(i);
+		}
+	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, tasks.length)) }, worker));
 
-	const stmts: D1PreparedStatement[] = [];
+	const settlements: Settlement[] = [];
 	for (const { i, out, error } of outcomes) {
-		const h = holds[i] as Extract<Reservation, { ok: true }>;
+		const h = holds[i];
+		if (!h.ok) throw new Error('call without reservation');
 		const model = tasks[i].model;
 		const bill = billed(i);
 		if (error !== undefined) {
-			stmts.push(db.prepare("UPDATE ai_attempt SET status = 'failed' WHERE id = ?1 AND status = 'reserved'").bind(h.id));
+			settlements.push({ hold: h, cost: 'failed' });
 			results[i] = { ok: false, reason: isGatewayCapError(error) ? 'gateway_cap' : 'error' };
 			continue;
 		}
@@ -268,27 +174,31 @@ export async function runWave(
 		const validUsage = typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0;
 		const value = model === 'clefFlash' ? parseClef(out) : model === 'spoilers' ? parseSpoilers(out) : parseClairic(out);
 		if (validUsage && actualPico(bill, tokens) > h.holdPico) {
-			stmts.push(...settleStatements(db, h, actualPico(bill, tokens), false));
+			settlements.push({ hold: h, cost: actualPico(bill, tokens) });
 			results[i] = { ok: false, reason: 'db_error' };
 			stop = 'db_error';
 			continue;
 		}
 		if (value === null || !validUsage) {
-			stmts.push(db.prepare("UPDATE ai_attempt SET status = 'failed' WHERE id = ?1 AND status = 'reserved'").bind(h.id));
+			settlements.push({ hold: h, cost: 'failed' });
 			results[i] = { ok: false, reason: 'invalid_response' };
 			continue;
 		}
-		stmts.push(...settleStatements(db, h, actualPico(bill, tokens), cfg.releaseUnused));
+		settlements.push({ hold: h, cost: actualPico(bill, tokens) });
 		results[i] = { ok: true, model, value } as WaveResult;
 	}
-	const unlaunched = holds.flatMap((h, i) => (h.ok && !launched.has(i) ? [h] : []));
+	holds.forEach((hold, i) => {
+		if (hold.ok && !launched.has(i)) settlements.push({ hold, cost: 'unlaunched' });
+	});
 	try {
-		if (stmts.length > 0) await db.batch(stmts);
+		await settleMany(db, settlements, cfg.releaseUnused);
 	} catch {
-		// Launched holds stay fully reserved. Results are not trusted without settlement.
+		// Never trust results without settlement. If an overrun could not be
+		// recorded, still attempt to disable the pool before returning.
+		const over = settlements.find(({ cost, hold }) => typeof cost === 'number' && cost > hold.holdPico);
+		if (over) await db.prepare('UPDATE budget_month SET disabled = 1 WHERE month = ?1').bind(over.hold.month).run().catch(() => {});
 		return { results: results.map((r) => (r.ok ? { ok: false, reason: 'db_error' } : r)), stop: 'db_error' };
 	}
-	await releaseUnlaunched(db, unlaunched).catch(() => {});
 	return { results, stop };
 }
 
@@ -411,12 +321,4 @@ export function adjacentYear(title: string, text: string, linkTitle: string | nu
 	}
 	if (years.size > 1) return 'conflict';
 	return years.size === 1 ? [...years][0] : null;
-}
-
-export function runClef(db: D1Database, ai: AiRunner, cfg: AiConfig, lease: string, state: string, nowMs: number, pool: Pool = 'live') {
-	return guardedRun(db, ai, cfg, lease, 'clefFlash', clefInput(state), parseClef, nowMs, pool);
-}
-
-export function runClairic(db: D1Database, ai: AiRunner, cfg: AiConfig, lease: string, state: string, nowMs: number, pool: Pool = 'live') {
-	return guardedRun(db, ai, cfg, lease, 'clairicFlash', clairicInput(state), parseClairic, nowMs, pool);
 }

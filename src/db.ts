@@ -92,7 +92,7 @@ export function invalidateStatements(
 			.bind(uri, nowMs, keepCid),
 		db
 			.prepare(
-				`UPDATE posts SET status = 'retract', text = NULL, link_title = NULL, attempts = 0, next_at = 0, claim = NULL, write_state = NULL,
+				`UPDATE posts SET status = 'retract', text = NULL, link_title = NULL, attempts = 0, next_at = 0, write_state = NULL,
 				 reason = 'source_changed', updated_at = ?2
 				 WHERE uri = ?1 AND ${other} AND status IN ('published', 'publishing')`
 			)
@@ -104,8 +104,7 @@ export function invalidateStatements(
 }
 
 export async function pendingCount(db: D1Database): Promise<number> {
-	// Live only: imported backfill rows must never crowd out live candidates.
-	const row = await db.prepare("SELECT count(*) AS n FROM posts WHERE source = 'live' AND status = 'pending'").first<{ n: number }>();
+	const row = await db.prepare("SELECT count(*) AS n FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending'").first<{ n: number }>();
 	return row?.n ?? 0;
 }
 
@@ -137,8 +136,6 @@ export interface PostRow {
 	year: number | null;
 	tmdb_id: number | null;
 	record_created_at: string | null;
-	source: 'live' | 'backfill';
-	bf_rank: number | null;
 	write_state: 'sent' | 'clear' | null;
 	spoilers: 0 | 1 | null;
 	spoiler_remote: 0 | 1 | null;

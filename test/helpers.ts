@@ -1,5 +1,6 @@
-import type { AiRunner } from '../src/ai';
-import type { Env } from '../src/config';
+import { type AiRunner, runWave } from '../src/ai';
+import type { AiConfig, Env } from '../src/config';
+import { type BudgetLimits, type Hold, type ModelKey, reserveMany, settleMany } from '../src/budget';
 import type { ConnectResult, JetstreamClient, RawStream } from '../src/jetstream';
 
 export const T0 = Date.parse('2026-12-18T12:00:00.000Z');
@@ -21,6 +22,19 @@ export function baseEnv(db: D1Database, over: Partial<Env> = {}): Env {
 		PUBLISHER_APP_PASSWORD: 'app-password',
 		...over
 	};
+}
+
+/** Exercise the production wave code even for a single call or reservation. */
+export async function runClef(db: D1Database, ai: AiRunner, cfg: AiConfig, lease: string, state: string, now: number) {
+	return (await runWave(db, ai, cfg, lease, [{ model: 'clefFlash', state }], now, 'live', 1)).results[0];
+}
+
+export async function reserve(db: D1Database, opts: BudgetLimits & { model: ModelKey; holdPico: number }) {
+	return (await reserveMany(db, opts, [opts]))[0];
+}
+
+export function settle(db: D1Database, hold: Hold, cost: number, releaseUnused: boolean) {
+	return settleMany(db, [{ hold, cost }], releaseUnused);
 }
 
 let cidCounter = 0;

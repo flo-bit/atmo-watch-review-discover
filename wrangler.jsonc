@@ -6,9 +6,7 @@
 	"workers_dev": false,
 	"preview_urls": false,
 	"observability": { "enabled": true },
-	// Even minutes: main run (ingest, live AI, all PDS writes, retractions).
-	// Odd minutes: backfill AI only (own per-invocation D1, connection and subrequest limits).
-	"triggers": { "crons": ["*/2 * * * *", "1-59/2 * * * *"] },
+	"triggers": { "crons": ["*/2 * * * *"] },
 	// Operational bound, not a cost guarantee. Measured parse and filter cost is about 4 ms
 	// per 1,000 events, so a 60,000-event run needs well under 1 s. See README "Infrastructure cost".
 	"limits": { "cpu_ms": 10000 },
@@ -29,27 +27,24 @@
 		// The only accepted gateway: postpaid Workers AI, authenticated, $15 sliding 30-day spend rule.
 		"AI_GATEWAY_ID": "atmo-watch-reviews",
 		// Gross micro-USD (published token rates, free allowance not assumed).
-		// Live per UTC month, paced by day: $5 while the backfill runs, up to 8000000 afterwards.
+		// Live per UTC month, paced by day.
 		"AI_MONTHLY_LIMIT_MICRO_USD": "5000000",
-		// One-time backfill pool across all runs (max 10000000). 0 = backfill rows are not processed.
+		// The optional spoiler fallback draws only from the remaining historical budget.
+		"SPOILER_RETRO_PER_RUN": "0",
+		"SPOILER_UPDATES_PER_RUN": "0",
 		"BACKFILL_LIMIT_MICRO_USD": "0",
 		// All pools over a rolling 31 days, kept within the gateway's $15 sliding 30-day rule.
-		// Backfill only gets what is left after a full live month.
+		// Spoiler fallback also leaves room for a full live month.
 		"AI_WINDOW_LIMIT_MICRO_USD": "15000000",
-		// Per invocation. A backfill candidate needs up to 2 calls.
+		// Per invocation, including any spoiler fallback calls.
 		"AI_MAX_CALLS_PER_RUN": "24",
 		// Concurrent AI and TMDB calls per wave (Workers allow 6 connections waiting for headers).
 		"AI_CONCURRENCY": "6",
 		"CANDIDATES_PER_RUN": "20",
-		// Backfill work per 2-minute run, after live work.
-		"BACKFILL_CANDIDATES_PER_RUN": "10",
-		// Backfill AI pauses while this many backfill mentions wait to be published.
-		"BACKFILL_MAX_WRITE_BACKLOG": "500",
-		// Mentions created per main run in one applyWrites call (live first, max 200).
+		// Mentions created per run in one applyWrites call (max 25).
 		"PUBLISH_PER_RUN": "25",
-		"BACKFILL_PUBLISH_PER_RUN": "10",
 		// Conservative copies of the PDS write limits (5,000 per hour, 35,000 per day).
-		// Backfill keeps 600/h and 3,000/day free for live; live keeps 100/h and 500/day for deletes.
+		// Spoiler updates keep 600/h and 3,000/day free for live; live keeps 100/h and 500/day for deletes.
 		"PDS_WRITE_POINTS_HOUR": "4800",
 		"PDS_WRITE_POINTS_DAY": "34500",
 		"FRESHNESS_MINUTES": "30",

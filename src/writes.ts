@@ -12,14 +12,14 @@ export const POINTS_CREATE = 3;
 export const POINTS_DELETE = 1;
 export const POINTS_UPDATE = 2;
 
-export type WriteTier = 'delete' | 'live' | 'backfill';
+export type WriteTier = 'delete' | 'live' | 'spoilers';
 
 export interface WriteLimits {
 	hour: number;
 	day: number;
 }
 
-/** Headroom kept free for higher tiers: deletes may use everything, backfill the least. */
+/** Headroom kept free for higher tiers: deletes may use everything, spoiler updates the least. */
 export function tierCaps(limits: WriteLimits, tier: WriteTier): WriteLimits {
 	if (tier === 'delete') return limits;
 	if (tier === 'live') return { hour: limits.hour - 100, day: limits.day - 500 };

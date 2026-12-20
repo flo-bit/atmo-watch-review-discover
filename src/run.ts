@@ -29,23 +29,22 @@ import {
 	PublisherError,
 	login
 } from './publisher';
-import { POINTS_DELETE, POINTS_CREATE, POINTS_UPDATE, availablePoints, cleanupPointsStatement, reservePoints, reservePointsStatement, setWriteBackoff, writeBackoffActive } from './writes';
+import { POINTS_DELETE, POINTS_CREATE, POINTS_UPDATE, availablePoints, cleanupPointsStatement, reservePoints, setWriteBackoff, writeBackoffActive } from './writes';
 import { resolveMovie, splitTitleYear } from './tmdb';
 import { mentionRkey, utcDay } from './util';
-import type { Pool } from './budget';
 import { type OptOuts, denyStatements, loadOptOuts, notSkipped } from './optout';
 
 /** Runs every 2 minutes. Everything below fits well inside one interval. */
 const LEASE_TTL_MS = 5 * 60_000;
 const INGEST_MS = 45_000;
 const WORK_DEADLINE_MS = 95_000;
-const BACKFILL_DEADLINE_MS = 100_000;
 const IDLE_MS = 10_000;
 // Replay can fill the bounded socket queue during a D1 flush. Drain a normal
 // two-minute window first, retaining only candidate rows and invalidation keys.
 const FLUSH_EVENTS = 40_000;
 const FLUSH_MS = 15_000;
 const MAX_ATTEMPTS = 4;
+const WAVE_SIZE = 50;
 const PENDING_TTL_MS = 24 * 3600_000;
 const TOMBSTONE_TTL_MS = 6 * 3600_000;
 const ATTEMPT_LOG_TTL_MS = 70 * 86_400_000;
@@ -85,8 +84,6 @@ interface Ctx {
 	now: () => number;
 	start: number;
 	token: string;
-	/** Time budget for AI and publishing work, from `start`. */
-	deadlineMs: number;
 	fetch: typeof fetch;
 	log: (event: Record<string, unknown>) => void;
 	report: RunReport;
@@ -122,7 +119,6 @@ export async function runOnce(env: Env, deps: Deps = {}): Promise<RunReport> {
 		now,
 		start,
 		token,
-		deadlineMs: WORK_DEADLINE_MS,
 		// workerd requires the global receiver even when invoked as ctx.fetch().
 		fetch: deps.fetch ?? globalThis.fetch.bind(globalThis),
 		log,
@@ -146,21 +142,21 @@ export async function runOnce(env: Env, deps: Deps = {}): Promise<RunReport> {
 		// Opt-outs after ingest, so candidates stored this run are covered too. Without the
 		// sets, nothing below spends AI, publishes or updates records; retractions continue.
 		const optOuts = cfg.mode === 'dry-run' || cfg.mode === 'live' || (cfg.mode === 'ingest' && cfg.publisher) ? await applyOptOuts(ctx) : null;
-		if ((cfg.mode === 'dry-run' || cfg.mode === 'live') && optOuts) {
-			const ai = deps.ai === undefined ? (env.AI as AiRunner | undefined) : deps.ai;
-			if (ai) await processPending(ctx, ai);
-		}
+		const ai = deps.ai === undefined ? (env.AI as AiRunner | undefined) : deps.ai;
+		let remaining = 0;
+		if (cfg.ai && optOuts && ai) remaining = await processPending(ctx, ai);
 		if (cfg.mode === 'live' && optOuts) {
-			// Backfill decisions made during a paid dry run are published without new AI calls.
-			await db
-				.prepare("UPDATE posts SET status = 'publishing', next_at = 0 WHERE source = 'backfill' AND status = 'dry_run' AND tmdb_id IS NOT NULL")
-				.run();
 			await publishReady(ctx);
 			// After new mentions, before the final retraction pass: retractions keep priority.
 			if (cfg.spoilerUpdatesPerRun > 0) await updateSpoilerRecords(ctx);
 		}
 		await processRetractions(ctx);
 		await cleanup(ctx);
+		// A missing spoiler answer can still occur on a new post. Give this fallback
+		// only spare time and calls, after publication, retractions and expiry.
+		if (ai && optOuts && cfg.ai?.backfillLimitPico && cfg.spoilerRetroPerRun && remaining > 0 && timeLeft(ctx, WORK_DEADLINE_MS - 30_000)) {
+			await classifySpoilers(ctx, ai, Math.min(remaining, cfg.spoilerRetroPerRun));
+		}
 		return ctx.report;
 	} finally {
 		await releaseLease(db, token).catch(() => {});
@@ -398,55 +394,35 @@ async function flush(ctx: Ctx, batch: Batch): Promise<boolean> {
 // ---------------------------------------------------------------- AI and matching
 
 /** Live candidates per main run: newest first, expire after a day. */
-async function processPending(ctx: Ctx, ai: AiRunner): Promise<void> {
+async function processPending(ctx: Ctx, ai: AiRunner): Promise<number> {
 	const { db, cfg } = ctx;
 	const stats: Record<string, number> = {};
 	ctx.report.ai = stats;
-	const live = (
+	const rows = (
 		await db
 			.prepare(
-				`SELECT * FROM posts WHERE source = 'live' AND status = 'pending' AND next_at <= ?1 AND event_ms >= ?2${notSkipped(4)}
+				`SELECT * FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending' AND next_at <= ?1 AND event_ms >= ?2${notSkipped(4)}
 				 ORDER BY event_ms DESC LIMIT ?3`
 			)
 			.bind(ctx.now(), ctx.now() - PENDING_TTL_MS, cfg.candidatesPerRun, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
-	await processRows(ctx, ai, live, 'live', cfg.ai!.maxCallsPerRun, stats, null);
-}
-
-const WAVE_SIZE = 50;
-
-/**
- * Process rows in waves. Each wave runs every row's next AI stage concurrently, then
- * applies all row updates in one D1 batch. Row updates only apply while the row is still
- * pending at the same CID and, for claimed backfill rows, still carries `claim`, so a stale
- * or overlapping job can never undo an invalidation or touch a replaced version.
- */
-async function processRows(
-	ctx: Ctx,
-	ai: AiRunner,
-	rows: PostRow[],
-	pool: Pool,
-	maxCalls: number,
-	stats: Record<string, number>,
-	claim: string | null
-): Promise<{ calls: number; stop: boolean }> {
-	const { db, cfg } = ctx;
+	// Persist each wave before advancing. Results only apply while the same CID is pending.
 	const aiCfg = cfg.ai!;
+	const maxCalls = aiCfg.maxCallsPerRun;
 	const bump = (k: string) => (stats[k] = (stats[k] ?? 0) + 1);
-	const prefix = pool === 'live' ? '' : 'bf_';
 	let calls = 0;
 	let active = rows.filter((r) => r.text !== null);
 	const stmts: D1PreparedStatement[] = rows
 		.filter((r) => r.text === null)
-		.map((r) => rejectStatement(ctx, r, 'no_text', claim));
+		.map((r) => rejectStatement(ctx, r, 'no_text'));
 
 	const flush = async () => {
 		if (stmts.length === 0) return;
 		await db.batch(stmts.splice(0));
 	};
 
-	while (active.length > 0 && calls < maxCalls && timeLeft(ctx, ctx.deadlineMs - 30_000)) {
+	while (active.length > 0 && calls < maxCalls && timeLeft(ctx, WORK_DEADLINE_MS - 30_000)) {
 		// Rows at stage 2 need no AI.
 		const aiRows = active.filter((r) => r.stage < 2).slice(0, Math.min(WAVE_SIZE, maxCalls - calls));
 		const waveRows = new Set(aiRows);
@@ -454,8 +430,8 @@ async function processRows(
 			model: r.stage === 0 ? ('clefFlash' as const) : ('clairicFlash' as const),
 			state: buildState(r.text!, r.link_title)
 		}));
-		const wave = tasks.length > 0 ? await runWave(db, ai, aiCfg, ctx.token, tasks, ctx.now(), pool, cfg.aiConcurrency) : { results: [], stop: null };
-		calls += tasks.filter((_, i) => wave.results[i].ok || (wave.results[i] as { reason: string }).reason !== 'not_launched').length;
+		const wave = tasks.length > 0 ? await runWave(db, ai, aiCfg, ctx.token, tasks, ctx.now(), 'live', cfg.aiConcurrency) : { results: [], stop: null };
+		calls += wave.results.filter((r) => r.ok || (r.reason !== 'not_launched' && r.reason !== 'budget')).length;
 
 		const nextActive: PostRow[] = [];
 		for (let i = 0; i < aiRows.length; i++) {
@@ -463,41 +439,41 @@ async function processRows(
 			const res = wave.results[i];
 			const model = tasks[i].model === 'clefFlash' ? 'clef' : 'clairic';
 			if (!res.ok) {
-				bump(`${prefix}${model}_${res.reason}`);
+				bump(`${model}_${res.reason}`);
 				if (res.reason === 'error' || res.reason === 'invalid_response' || res.reason === 'gateway_cap') {
-					stmts.push(retryStatement(ctx, row, claim));
+					stmts.push(retryStatement(ctx, row));
 				}
 				continue;
 			}
-			bump(`${prefix}${model}`);
+			bump(model);
 			if (res.model === 'clefFlash') {
 				if (res.value.review < REVIEW_THRESHOLD) {
-					stmts.push(rejectStatement(ctx, row, 'not_review', claim));
+					stmts.push(rejectStatement(ctx, row, 'not_review'));
 					continue;
 				}
 				row.sentiment = res.value.sentiment;
 				row.stage = 1;
 				stmts.push(
 					db
-						.prepare(q(`UPDATE posts SET stage = 1, sentiment = ?3, attempts = 0, updated_at = ?4 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'{G}`, claim, 4))
-						.bind(...g(claim, row.uri, row.cid, row.sentiment, ctx.now()))
+						.prepare(`UPDATE posts SET stage = 1, sentiment = ?3, attempts = 0, updated_at = ?4 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`)
+						.bind(row.uri, row.cid, row.sentiment, ctx.now())
 				);
 				nextActive.push(row);
 				continue;
 			}
 			if (res.model !== 'clairicFlash') continue;
 			if (!res.value.review) {
-				stmts.push(rejectStatement(ctx, row, 'not_review_2', claim));
+				stmts.push(rejectStatement(ctx, row, 'not_review_2'));
 				continue;
 			}
 			const grounded = groundTitle(res.value.title, row.text!, row.link_title);
 			if (!grounded) {
-				stmts.push(rejectStatement(ctx, row, 'no_title', claim));
+				stmts.push(rejectStatement(ctx, row, 'no_title'));
 				continue;
 			}
 			const year = adjacentYear(splitTitleYear(grounded.title).title, row.text!, row.link_title, ctx.now());
 			if (year === 'conflict') {
-				stmts.push(rejectStatement(ctx, row, 'year_conflict', claim));
+				stmts.push(rejectStatement(ctx, row, 'year_conflict'));
 				continue;
 			}
 			row.title = grounded.title;
@@ -506,13 +482,9 @@ async function processRows(
 			stmts.push(
 				db
 					.prepare(
-						q(
-							`UPDATE posts SET stage = 2, title = ?3, year = ?4, attempts = 0, updated_at = ?5, spoilers = ?6 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'{G}`,
-							claim,
-							6
-						)
+						`UPDATE posts SET stage = 2, title = ?3, year = ?4, attempts = 0, updated_at = ?5, spoilers = ?6 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`
 					)
-					.bind(...g(claim, row.uri, row.cid, row.title, row.year, ctx.now(), spoilerInt(res.value.spoilers)))
+					.bind(row.uri, row.cid, row.title, row.year, ctx.now(), spoilerInt(res.value.spoilers))
 			);
 			nextActive.push(row);
 		}
@@ -524,24 +496,20 @@ async function processRows(
 			const row = matchRows[i];
 			const match = matches[i];
 			if (!match.ok) {
-				bump(`${prefix}tmdb_${match.reason}`);
-				stmts.push(match.reason === 'error' ? retryStatement(ctx, row, claim) : rejectStatement(ctx, row, `tmdb_${match.reason}`, claim));
+				bump(`tmdb_${match.reason}`);
+				stmts.push(match.reason === 'error' ? retryStatement(ctx, row) : rejectStatement(ctx, row, `tmdb_${match.reason}`));
 				continue;
 			}
-			bump(`${prefix}matched`);
+			bump('matched');
 			const nextStatus = cfg.mode === 'live' ? 'publishing' : 'dry_run';
 			stmts.push(
 				db
 					.prepare(
-						q(
-							`UPDATE posts SET status = ?3, tmdb_id = ?4, text = NULL, link_title = NULL, title = NULL, year = NULL, attempts = 0, next_at = 0,
-							 reason = ?5, record_created_at = ?7, write_state = NULL, claim = NULL, updated_at = ?6
-							 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'{G}`,
-							claim,
-							7
-						)
+						`UPDATE posts SET status = ?3, tmdb_id = ?4, text = NULL, link_title = NULL, title = NULL, year = NULL, attempts = 0, next_at = 0,
+						 reason = ?5, record_created_at = ?7, write_state = NULL, updated_at = ?6
+						 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`
 					)
-					.bind(...g(claim, row.uri, row.cid, nextStatus, match.tmdbId, DECISION_VERSION, ctx.now(), new Date(ctx.now()).toISOString()))
+					.bind(row.uri, row.cid, nextStatus, match.tmdbId, DECISION_VERSION, ctx.now(), new Date(ctx.now()).toISOString())
 			);
 			if (cfg.mode === 'dry-run') {
 				(ctx.report.dryRun ??= []).push({
@@ -555,25 +523,14 @@ async function processRows(
 			}
 		}
 		await flush();
-		if (wave.stop) return { calls, stop: wave.stop !== 'budget' };
+		if (wave.stop) return wave.stop === 'budget' ? maxCalls - calls : 0;
 		// Rows not in this wave keep waiting; rows that passed stage 0 come back for stage 1.
 		const remaining = active.filter((r) => !waveRows.has(r) && r.stage < 2);
 		active = [...remaining, ...nextActive.filter((r) => r.stage === 1)];
 		if (tasks.length === 0) break;
 	}
 	await flush();
-	return { calls, stop: false };
-}
-
-/**
- * Claim guard for row updates: with a claim, `{G}` becomes `AND claim = ?N` and the claim is
- * bound as the last parameter; without one it disappears. `q` and `g` must be used together.
- */
-function q(sql: string, claim: string | null, nArgs: number): string {
-	return sql.replace('{G}', claim === null ? '' : ` AND claim = ?${nArgs + 1}`);
-}
-function g(claim: string | null, ...args: unknown[]): unknown[] {
-	return claim === null ? args : [...args, claim];
+	return maxCalls - calls;
 }
 
 function spoilerInt(v: boolean | null | undefined): number | null {
@@ -592,25 +549,21 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 	return out;
 }
 
-function rejectStatement(ctx: Ctx, row: PostRow, reason: string, claim: string | null): D1PreparedStatement {
+function rejectStatement(ctx: Ctx, row: PostRow, reason: string): D1PreparedStatement {
 	return ctx.db
 		.prepare(
-			q(
-				`UPDATE posts SET status = 'rejected', text = NULL, link_title = NULL, title = NULL, claim = NULL, reason = ?3, updated_at = ?4
-				 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'{G}`,
-				claim,
-				4
-			)
+			`UPDATE posts SET status = 'rejected', text = NULL, link_title = NULL, title = NULL, reason = ?3, updated_at = ?4
+			 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`
 		)
-		.bind(...g(claim, row.uri, row.cid, reason, ctx.now()));
+		.bind(row.uri, row.cid, reason, ctx.now());
 }
 
-function retryStatement(ctx: Ctx, row: PostRow, claim: string | null): D1PreparedStatement {
+function retryStatement(ctx: Ctx, row: PostRow): D1PreparedStatement {
 	const attempts = row.attempts + 1;
-	if (attempts >= MAX_ATTEMPTS) return rejectStatement(ctx, row, 'retries_exhausted', claim);
+	if (attempts >= MAX_ATTEMPTS) return rejectStatement(ctx, row, 'retries_exhausted');
 	return ctx.db
-		.prepare(q(`UPDATE posts SET attempts = ?3, next_at = ?4, updated_at = ?4, claim = NULL WHERE uri = ?1 AND cid = ?2 AND status = 'pending'{G}`, claim, 4))
-		.bind(...g(claim, row.uri, row.cid, attempts, ctx.now() + backoff(attempts)));
+		.prepare(`UPDATE posts SET attempts = ?3, next_at = ?4, updated_at = ?4 WHERE uri = ?1 AND cid = ?2 AND status = 'pending'`)
+		.bind(row.uri, row.cid, attempts, ctx.now() + backoff(attempts));
 }
 
 // ---------------------------------------------------------------- spoiler retro classification
@@ -621,13 +574,13 @@ const SPOILER_MAX_ATTEMPTS = 3;
  * Classify already-decided rows that have no spoiler result: publishing first (they are
  * about to be created, so the create can carry the field), then pending stage 2, then
  * published. Only the spoiler columns are written, and only while the row is still at the
- * same CID with no result, so this never races the main writer, matching or sentiment.
+ * same CID with no result.
  *
  * Text comes from the row if still stored, otherwise from the AppView with the same exact
  * CID, author and moderation-label check as publishing. A changed, deleted or hidden source
  * is noted and never classified. Spend is charged to the one-time backfill pool.
  */
-async function classifySpoilers(ctx: Ctx, ai: AiRunner): Promise<void> {
+async function classifySpoilers(ctx: Ctx, ai: AiRunner, limit: number): Promise<void> {
 	const { db, cfg } = ctx;
 	const stats: Record<string, number> = {};
 	ctx.report.spoilers = stats;
@@ -635,12 +588,12 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner): Promise<void> {
 	const rows = (
 		await db
 			.prepare(
-				`SELECT * FROM posts WHERE spoilers IS NULL AND spoiler_note IS NULL
+				`SELECT * FROM posts INDEXED BY posts_missing_spoilers WHERE spoilers IS NULL AND spoiler_note IS NULL
 				   AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2))${notSkipped(2)}
 				 ORDER BY CASE status WHEN 'publishing' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, updated_at
 				 LIMIT ?1`
 			)
-			.bind(cfg.spoilerRetroPerRun, ctx.optOuts!.skipJson)
+			.bind(limit, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
 	if (rows.length === 0) return;
@@ -682,7 +635,7 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner): Promise<void> {
 	}
 	if (notes.length > 0) await db.batch(notes.splice(0));
 
-	for (let i = 0; i < work.length && timeLeft(ctx, ctx.deadlineMs - 30_000); i += WAVE_SIZE) {
+	for (let i = 0; i < work.length && timeLeft(ctx, WORK_DEADLINE_MS - 30_000); i += WAVE_SIZE) {
 		const slice = work.slice(i, i + WAVE_SIZE);
 		const wave = await runWave(db, ai, cfg.ai!, ctx.token, slice.map((w) => ({ model: 'spoilers' as const, state: w.state })), ctx.now(), 'backfill', cfg.aiConcurrency);
 		const stmts: D1PreparedStatement[] = [];
@@ -713,103 +666,6 @@ async function classifySpoilers(ctx: Ctx, ai: AiRunner): Promise<void> {
 		});
 		if (stmts.length > 0) await db.batch(stmts);
 		if (wave.stop) return;
-	}
-}
-
-// ---------------------------------------------------------------- backfill AI job
-
-/** Cron expression of the backfill-AI-only job (odd minutes); everything else is the main run. */
-export const BACKFILL_AI_CRON = '1-59/2 * * * *';
-const BACKFILL_LEASE = 'backfill_ai';
-const BACKFILL_LEASE_TTL_MS = 5 * 60_000;
-
-/**
- * Separate cron invocation (odd minutes) that only runs backfill AI, so it has its own
- * per-invocation limits (1,000 D1 queries, 6 connections waiting for headers). It never
- * touches the PDS, Jetstream or live rows. Rows are claimed with a token and a deadline;
- * results only apply to rows that still carry the claim.
- */
-export async function runBackfillAi(env: Env, deps: Deps = {}): Promise<RunReport> {
-	const cfg = parseConfig(env);
-	const now = deps.now ?? Date.now;
-	const log = deps.log ?? ((e) => console.log(JSON.stringify(e)));
-	const report: RunReport = { mode: cfg.mode, status: 'done' };
-	if (cfg.errors.length > 0) return { mode: cfg.mode, status: 'config_error', errors: cfg.errors };
-	if (
-		(cfg.mode !== 'live' && cfg.mode !== 'dry-run') ||
-		!cfg.ai ||
-		cfg.ai.backfillLimitPico === 0 ||
-		(cfg.backfillCandidatesPerRun === 0 && cfg.spoilerRetroPerRun === 0)
-	) {
-		return { mode: cfg.mode, status: 'off' };
-	}
-	const ai = deps.ai === undefined ? (env.AI as AiRunner | undefined) : deps.ai;
-	if (!ai) return { mode: cfg.mode, status: 'off' };
-	const db = env.DB;
-	const token = deps.token ?? crypto.randomUUID();
-	const start = now();
-	const got = await db
-		.prepare(
-			`INSERT INTO job_lease (name, token, expires_at) VALUES (?1, ?2, ?3)
-			 ON CONFLICT (name) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at WHERE job_lease.expires_at <= ?4
-			 RETURNING token`
-		)
-		.bind(BACKFILL_LEASE, token, start + BACKFILL_LEASE_TTL_MS, start)
-		.first<{ token: string }>();
-	if (got?.token !== token) return { mode: cfg.mode, status: 'busy' };
-	const ctx: Ctx = {
-		db,
-		cfg,
-		now,
-		start,
-		token,
-		deadlineMs: BACKFILL_DEADLINE_MS,
-		fetch: deps.fetch ?? globalThis.fetch.bind(globalThis),
-		log,
-		report
-	};
-	try {
-		// No AI at all without the opt-out sets.
-		const optOuts = await getOptOuts(ctx);
-		if (!optOuts) {
-			report.stopped = 'optout_unavailable';
-			return report;
-		}
-		// Spoiler retro classification first: it does not depend on the publish backlog.
-		if (cfg.spoilerRetroPerRun > 0) await classifySpoilers(ctx, ai);
-		if (cfg.backfillCandidatesPerRun === 0) return report;
-		// Pause while published output lags behind: no AI spend on decisions that would wait.
-		const backlog = await db
-			.prepare("SELECT count(*) AS n FROM posts WHERE source = 'backfill' AND status = 'publishing'")
-			.first<{ n: number }>();
-		if ((backlog?.n ?? 0) >= cfg.backfillMaxWriteBacklog && cfg.mode === 'live') {
-			report.stopped = 'write_backlog';
-			return report;
-		}
-		const until = start + BACKFILL_LEASE_TTL_MS;
-		// Claim in one statement; rows whose claim expired (a crashed job) are claimable again.
-		const rows = (
-			await db
-				.prepare(
-					`UPDATE posts SET claim = ?1, claim_until = ?2 WHERE uri IN (
-					   SELECT uri FROM posts WHERE source = 'backfill' AND status = 'pending' AND next_at <= ?3
-					     AND (claim IS NULL OR claim_until <= ?3)${notSkipped(5)}
-					   ORDER BY bf_rank LIMIT ?4)
-					 RETURNING *`
-				)
-				.bind(token, until, start, cfg.backfillCandidatesPerRun, optOuts.skipJson)
-				.all<PostRow>()
-		).results.sort((a, b) => (a.bf_rank ?? 0) - (b.bf_rank ?? 0));
-		const stats: Record<string, number> = {};
-		report.ai = stats;
-		report.candidates = rows.length;
-		await processRows(ctx, ai, rows, 'backfill', cfg.ai.maxCallsPerRun, stats, token);
-		// Unfinished claimed rows become claimable again at once.
-		await db.prepare("UPDATE posts SET claim = NULL WHERE claim = ?1 AND status = 'pending'").bind(token).run();
-		return report;
-	} finally {
-		await db.prepare('UPDATE job_lease SET expires_at = 0 WHERE name = ?1 AND token = ?2').bind(BACKFILL_LEASE, token).run().catch(() => {});
-		log({ event: 'backfill_ai_run', ...report, ms: now() - start });
 	}
 }
 
@@ -960,8 +816,8 @@ async function verifyUnknownWrites(ctx: Ctx, session: Session, rows: PostRow[]):
 }
 
 /**
- * Publish decided mentions in one applyWrites call per run: live first, then backfill.
- * Before the call, one D1 batch reserves write points for the creates and marks the rows
+ * Publish decided mentions in one applyWrites call per run.
+ * Before the call, reserve write points for the creates and mark the rows
  * 'sent' (only if points were granted). A clear success marks them published. A definite
  * refusal clears them for retry; anything else leaves them 'sent' for verification.
  */
@@ -971,40 +827,21 @@ async function publishReady(ctx: Ctx): Promise<void> {
 		ctx.report.stopped = 'pds_backoff';
 		return;
 	}
-	const liveCap = Math.min(cfg.publishPerRun, 25);
-	const live = (
+	const rows = (
 		await db
-			.prepare(`SELECT * FROM posts WHERE source = 'live' AND status = 'publishing' AND next_at <= ?1${notSkipped(3)} ORDER BY updated_at LIMIT ?2`)
-			.bind(ctx.now(), liveCap, ctx.optOuts!.skipJson)
+			.prepare(`SELECT * FROM posts INDEXED BY posts_live_publishing WHERE source = 'live' AND status = 'publishing' AND next_at <= ?1${notSkipped(3)} ORDER BY updated_at LIMIT ?2`)
+			.bind(ctx.now(), cfg.publishPerRun, ctx.optOuts!.skipJson)
 			.all<PostRow>()
 	).results;
-	const backfill = (
-		await db
-			.prepare(`SELECT * FROM posts WHERE source = 'backfill' AND status = 'publishing' AND next_at <= ?1${notSkipped(3)} ORDER BY bf_rank LIMIT ?2`)
-			.bind(ctx.now(), Math.max(0, Math.min(cfg.backfillPublishPerRun, cfg.publishPerRun - live.length)), ctx.optOuts!.skipJson)
-			.all<PostRow>()
-	).results;
-	if (live.length + backfill.length === 0) return;
+	if (rows.length === 0) return;
 	const session = await getSession(ctx);
 	if (!session) return;
 
-	// AppView checks in chunks of 25 (getPosts limit).
-	const all = [...live, ...backfill];
-	const chunks: PostRow[][] = [];
-	for (let i = 0; i < all.length; i += 25) chunks.push(all.slice(i, i + 25));
-	const views = await mapLimit(chunks, 4, (c) => fetchPosts(ctx, c.map((r) => r.uri)));
-	const current = new Map<string, AppviewPost>();
-	const checked = new Set<string>();
-	chunks.forEach((c, i) => {
-		const v = views[i];
-		if (!v) return;
-		for (const r of c) checked.add(r.uri);
-		for (const [k, p] of v) current.set(k, p);
-	});
+	const current = await fetchPosts(ctx, rows.map((r) => r.uri));
+	if (!current) return;
 	const stmts: D1PreparedStatement[] = [];
 	const publishable: PostRow[] = [];
-	for (const row of all) {
-		if (!checked.has(row.uri)) continue;
+	for (const row of rows) {
 		if (isPublishable(row, current.get(row.uri))) {
 			publishable.push(row);
 			continue;
@@ -1028,9 +865,9 @@ async function publishReady(ctx: Ctx): Promise<void> {
 	}
 	if (ready.length === 0) return;
 
-	// Reserve points per tier, live first, then mark rows 'sent' in the same batch.
+	const avail = Math.floor((await availablePoints(db, cfg.writePoints, 'live', ctx.now())) / POINTS_CREATE);
 	const writes: { row: PostRow; rkey: string; record: MentionRecord }[] = [];
-	for (const row of ready) {
+	for (const row of ready.slice(0, avail)) {
 		writes.push({
 			row,
 			rkey: await mentionRkey(row.uri),
@@ -1046,37 +883,22 @@ async function publishReady(ctx: Ctx): Promise<void> {
 			})
 		});
 	}
-	const liveW = writes.filter((w) => w.row.source === 'live');
-	const bfW = writes.filter((w) => w.row.source !== 'live');
-	const granted: typeof writes = [];
-	for (const [tier, group] of [['live', liveW], ['backfill', bfW]] as const) {
-		if (group.length === 0) continue;
-		const avail = Math.floor((await availablePoints(db, cfg.writePoints, tier, ctx.now())) / POINTS_CREATE);
-		const take = group.slice(0, avail);
-		if (take.length === 0) {
-			ctx.report.stopped = `write_points_${tier}`;
-			continue;
-		}
-		// Points first (never refunded), then mark exactly the rows that will be sent.
-		if (!(await reservePoints(db, cfg.writePoints, tier, take.length * POINTS_CREATE, ctx.now()))) {
-			ctx.report.stopped = `write_points_${tier}`;
-			continue;
-		}
-		const res = await db.batch(
-			take.map((w) =>
-				db
-					.prepare(
-						`UPDATE posts SET write_state = 'sent', attempts = attempts + 1, updated_at = ?3
-						 WHERE uri = ?1 AND cid = ?2 AND status = 'publishing'`
-					)
-					.bind(w.row.uri, w.row.cid, ctx.now())
-			)
-		);
-		// Rows that changed meanwhile (invalidated, replaced) are not sent.
-		take.forEach((w, i) => {
-			if (res[i].meta.changes === 1) granted.push(w);
-		});
+	if (!writes.length || !(await reservePoints(db, cfg.writePoints, 'live', writes.length * POINTS_CREATE, ctx.now()))) {
+		ctx.report.stopped = 'write_points_live';
+		return;
 	}
+	const sent = await db.batch(
+		writes.map((w) =>
+			db
+				.prepare(
+					`UPDATE posts SET write_state = 'sent', attempts = attempts + 1, updated_at = ?3
+					 WHERE uri = ?1 AND cid = ?2 AND status = 'publishing'`
+				)
+				.bind(w.row.uri, w.row.cid, ctx.now())
+		)
+	);
+	// Rows that changed meanwhile (invalidated, replaced) are not sent.
+	const granted = writes.filter((_, i) => sent[i].meta.changes === 1);
 	if (granted.length === 0) return;
 
 	try {
@@ -1102,8 +924,6 @@ async function publishReady(ctx: Ctx): Promise<void> {
 		);
 		return;
 	}
-	// A source change can arrive while the call is in flight; then the row is no longer
-	// 'publishing' and the record is retracted instead of being marked published.
 	// If a source change arrived while the call was in flight, invalidation already moved the
 	// row to 'retract' and the new record will be deleted; only untouched rows become published.
 	const done = await db.batch(
@@ -1127,7 +947,7 @@ async function publishReady(ctx: Ctx): Promise<void> {
  *   never written);
  * - writes the same value plus containsSpoilers with putRecord swapRecord = that CID, so a
  *   record changed or deleted in between is refused, never overwritten or recreated;
- * - reserves 2 write points in the backfill tier first, below the live and delete headroom,
+ * - reserves 2 write points in the spoiler tier first, below the live and delete headroom,
  *   and stops on a 429 backoff.
  * Only rows still 'published' are selected, so rows queued for retraction are never touched,
  * and the row update requires the same CID and status.
@@ -1141,7 +961,7 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 	const rows = (
 		await db
 			.prepare(
-				`SELECT * FROM posts WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL${notSkipped(2)}
+				`SELECT * FROM posts INDEXED BY posts_spoiler_update WHERE status = 'published' AND spoilers = 1 AND spoiler_remote IS NULL AND spoiler_note IS NULL${notSkipped(2)}
 				 ORDER BY updated_at LIMIT ?1`
 			)
 			.bind(cfg.spoilerUpdatesPerRun, ctx.optOuts!.skipJson)
@@ -1159,7 +979,7 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 			.bind(row.uri, row.cid, remote, reason)
 			.run();
 	for (const row of rows) {
-		if (!timeLeft(ctx, ctx.deadlineMs)) break;
+		if (!timeLeft(ctx, WORK_DEADLINE_MS)) break;
 		const rkey = await mentionRkey(row.uri);
 		let existing;
 		try {
@@ -1189,7 +1009,7 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 			bump('already_set');
 			continue;
 		}
-		if (!(await reservePoints(db, cfg.writePoints, 'backfill', POINTS_UPDATE, ctx.now()))) {
+		if (!(await reservePoints(db, cfg.writePoints, 'spoilers', POINTS_UPDATE, ctx.now()))) {
 			ctx.report.stopped = 'write_points_spoilers';
 			return;
 		}
@@ -1212,7 +1032,7 @@ async function updateSpoilerRecords(ctx: Ctx): Promise<void> {
 }
 
 /**
- * Delete records for invalidated sources. Independent of the AI budget and of backfill.
+ * Delete records for invalidated sources. Independent of the AI budget.
  * Deletes may use the full write-point caps, and points are reserved before each batch.
  */
 async function processRetractions(ctx: Ctx): Promise<void> {
@@ -1220,7 +1040,7 @@ async function processRetractions(ctx: Ctx): Promise<void> {
 	if (await writeBackoffActive(db, ctx.now())) return;
 	const rows = (
 		await db
-			.prepare("SELECT uri, attempts FROM posts WHERE status = 'retract' AND next_at <= ?1 LIMIT ?2")
+			.prepare("SELECT uri, attempts FROM posts INDEXED BY posts_retract WHERE status = 'retract' AND next_at <= ?1 LIMIT ?2")
 			.bind(ctx.now(), RETRACT_PER_RUN)
 			.all<{ uri: string; attempts: number }>()
 	).results;
@@ -1236,7 +1056,7 @@ async function processRetractions(ctx: Ctx): Promise<void> {
 		return;
 	}
 	for (const row of rows.slice(0, allowed)) {
-		if (!timeLeft(ctx, ctx.deadlineMs + 10_000)) break;
+		if (!timeLeft(ctx, WORK_DEADLINE_MS + 10_000)) break;
 		try {
 			await deleteMention(session, await mentionRkey(row.uri), ctx.fetch);
 			await db.prepare("DELETE FROM posts WHERE uri = ?1 AND status = 'retract'").bind(row.uri).run();
@@ -1284,10 +1104,10 @@ async function shutdownRetract(ctx: Ctx): Promise<void> {
 async function cleanup(ctx: Ctx): Promise<void> {
 	const nowMs = ctx.now();
 	await ctx.db.batch([
-		ctx.db.prepare("DELETE FROM posts WHERE source = 'live' AND status = 'pending' AND event_ms < ?1").bind(nowMs - PENDING_TTL_MS),
+		ctx.db.prepare("DELETE FROM posts INDEXED BY posts_live_pending WHERE source = 'live' AND status = 'pending' AND event_ms < ?1").bind(nowMs - PENDING_TTL_MS),
 		ctx.db
-			// Backfill tombstones are kept so a repeated import can never charge twice.
-			.prepare("DELETE FROM posts WHERE source = 'live' AND status IN ('rejected', 'dry_run') AND updated_at < ?1")
+			// Historical tombstones still guard against replays.
+			.prepare("DELETE FROM posts INDEXED BY posts_live_tombstones WHERE source = 'live' AND status IN ('rejected', 'dry_run') AND updated_at < ?1")
 			.bind(nowMs - TOMBSTONE_TTL_MS),
 		ctx.db.prepare('DELETE FROM ai_attempt WHERE created_at < ?1').bind(nowMs - ATTEMPT_LOG_TTL_MS),
 		ctx.db.prepare("DELETE FROM meta WHERE key LIKE 'logins:%' AND key < ?1").bind(`logins:${utcDay(nowMs - 2 * 86_400_000)}`),

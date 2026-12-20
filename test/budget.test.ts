@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { runClef } from '../src/ai';
-import { MODELS, budgetStatus, pacedCapPico, reserve, settle, worstCasePico } from '../src/budget';
+import { MODELS, budgetStatus, pacedCapPico, reserveMany, settleMany, windowChargedPico, worstCasePico } from '../src/budget';
 import { LIVE_MAX_MICRO_USD, PICO_PER_MICRO, parseConfig } from '../src/config';
 import { acquireLease } from '../src/db';
 import { createDb } from './d1';
-import { FakeAi, T0, baseEnv } from './helpers';
+import { FakeAi, T0, baseEnv, reserve, runClef, settle } from './helpers';
 
 const LIMIT = 5_000_000 * PICO_PER_MICRO;
 const END_OF_MONTH = Date.parse('2026-12-31T23:00:00Z');
@@ -20,6 +19,14 @@ describe('config', () => {
 		const { d1 } = createDb();
 		const cfg = parseConfig(baseEnv(d1, { AI_MONTHLY_LIMIT_MICRO_USD: String(LIVE_MAX_MICRO_USD + 1) }));
 		expect(cfg.errors.some((e) => e.includes('AI_MONTHLY_LIMIT_MICRO_USD'))).toBe(true);
+	});
+
+	it('rejects other gateways and oversized window or spoiler budgets', () => {
+		const { d1 } = createDb();
+		expect(parseConfig(baseEnv(d1, { AI_GATEWAY_ID: 'other' })).errors.join()).toMatch(/atmo-watch-reviews/);
+		expect(parseConfig(baseEnv(d1, { BACKFILL_LIMIT_MICRO_USD: '10000001' })).errors.length).toBeGreaterThan(0);
+		expect(parseConfig(baseEnv(d1, { AI_WINDOW_LIMIT_MICRO_USD: '15000001' })).errors.length).toBeGreaterThan(0);
+		expect(parseConfig(baseEnv(d1)).ai).toMatchObject({ backfillLimitPico: 0, windowLimitPico: 15e12 });
 	});
 
 	it('requires an explicit limit and gateway for AI modes', () => {
@@ -136,6 +143,57 @@ describe('budget', () => {
 		if (!r.ok) throw new Error('reserve');
 		await settle(d1, r, 100, false);
 		expect((await budgetStatus(d1, END_OF_MONTH))?.reserved_pico).toBe(1000);
+	});
+});
+
+describe('wave accounting', () => {
+	const opts = { leaseToken: 'tok', pool: 'live' as const, poolLimitPico: 10000, windowCapPico: 10000, nowMs: END_OF_MONTH };
+	const request = (holdPico: number) => ({ model: 'clefFlash' as const, holdPico });
+
+	it('keeps historical spend in both the one-time pool and rolling window', async () => {
+		const { d1 } = await leased();
+		const all = { ...opts, ...request(800), pool: 'backfill' as const, poolLimitPico: 1000 };
+		expect((await reserve(d1, all)).ok).toBe(true);
+		const rs = await reserveMany(d1, { ...opts, windowCapPico: 1000 }, [request(201), request(200)]);
+		expect(rs.map((r) => r.ok)).toEqual([false, true]);
+		expect(await windowChargedPico(d1, END_OF_MONTH)).toBe(1000);
+		const nowMs = END_OF_MONTH + 40 * 86_400_000;
+		await acquireLease(d1, 'later', nowMs, 600_000);
+		expect(await windowChargedPico(d1, nowMs)).toBe(0);
+		expect((await reserve(d1, { ...all, nowMs, leaseToken: 'later' })).ok).toBe(false);
+	});
+
+	it('settles mixed outcomes once, including a net refund with a gross overrun', async () => {
+		const { d1, fake } = await leased();
+		const holds = await reserveMany(d1, opts, [100, 200, 300, 400].map(request));
+		const costs = [125, 25, 'failed', 'unlaunched'] as const;
+		const outcomes = holds.map((hold, i) => {
+			if (!hold.ok) throw new Error('reserve');
+			return { hold, cost: costs[i] };
+		});
+		const changes = () => fake.query<{ n: number }>('SELECT total_changes() AS n')[0].n;
+		const before = changes();
+		await settleMany(d1, outcomes, true);
+		expect(changes() - before).toBe(6); // four audit rows, one month, one day
+		expect(await budgetStatus(d1, END_OF_MONTH)).toMatchObject({ reserved_pico: 450, attempts: 3, overrun_pico: 25, disabled: 1 });
+		expect(await windowChargedPico(d1, END_OF_MONTH)).toBe(450);
+		expect(fake.query('SELECT actual_pico, status FROM ai_attempt ORDER BY id')).toEqual([
+			{ actual_pico: 125, status: 'settled' }, { actual_pico: 25, status: 'settled' },
+			{ actual_pico: null, status: 'failed' }, { actual_pico: 0, status: 'settled' }
+		]);
+	});
+
+	it('rolls back the entire wave on a duplicate, a mismatched hold or a missing day', async () => {
+		const { d1, fake } = await leased();
+		const [a, b] = await reserveMany(d1, opts, [request(100), request(200)]);
+		if (!a.ok || !b.ok) throw new Error('reserve');
+		const first = { hold: a, cost: 50 };
+		await expect(settleMany(d1, [first, first], true)).rejects.toThrow();
+		await expect(settleMany(d1, [first, { hold: { ...b, holdPico: 201 }, cost: 10 }], true)).rejects.toThrow();
+		fake.sqlite.exec('DELETE FROM ai_day');
+		await expect(settleMany(d1, [first, { hold: b, cost: 10 }], true)).rejects.toThrow();
+		expect(await budgetStatus(d1, END_OF_MONTH)).toMatchObject({ reserved_pico: 300, attempts: 2 });
+		expect(fake.query("SELECT id FROM ai_attempt WHERE status = 'reserved'")).toHaveLength(2);
 	});
 });
 

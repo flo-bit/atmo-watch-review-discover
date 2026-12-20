@@ -4,7 +4,7 @@
 	"name": "review-discovery-smoke",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-12-01",
-	"triggers": { "crons": ["*/2 * * * *", "1-59/2 * * * *"] },
+	"triggers": { "crons": ["*/2 * * * *"] },
 	"d1_databases": [
 		{
 			"binding": "DB",

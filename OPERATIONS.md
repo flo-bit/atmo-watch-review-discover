@@ -6,12 +6,7 @@ No UI, queue, Durable Object, Contrail or separate server. D1 holds only operati
 
 ## How a run works
 
-Two crons share one Worker:
-
-- **Main run**, even minutes (`*/2 * * * *`): everything below. It holds the main D1 lease.
-- **Backfill AI job**, odd minutes (`1-59/2 * * * *`): only AI and matching for imported backfill rows (see "Backfill"). It has its own lease and its own per-invocation limits, and never touches Jetstream, live rows or the PDS.
-
-Each main run takes a single-writer lease in D1, then:
+One cron runs every two minutes (`*/2 * * * *`). Each run takes a single-writer lease in D1, then:
 
 1. **Retractions.** Deletes mentions whose source post was deleted or edited, or that failed the pre-publication check. This step ignores the AI budget, the mode's AI settings, language and age.
 2. **Ingest** (at most 45 s and `MAX_EVENTS_PER_RUN` events). Connects to the pinned Jetstream v2 host for `app.bsky.feed.post` commits, starting from the stored `seq`.
@@ -24,9 +19,9 @@ Each main run takes a single-writer lease in D1, then:
    - The run stops when it reaches events newer than its own start time.
 3. **Opt-outs** (`dry-run`, `live`, and `ingest` with a publisher). Loads the opt-out sets (see "Opt-outs") and, in one D1 transaction, moves every tracked row of an opted-out author out of the queues. If the sets are unavailable, steps 4 to 6 are skipped for this run.
 4. **AI** (`dry-run` and `live` only, at most `AI_MAX_CALLS_PER_RUN` calls). Takes fresh pending posts, newest first, skipping opted-out and unknown authors.
-   - Work runs in waves of up to 50 rows. One D1 batch reserves every hold, at most `AI_CONCURRENCY` calls run at once, and one batch settles them and applies the row updates.
+   - Work runs in waves of up to 50 rows. One D1 batch reserves every hold, at most `AI_CONCURRENCY` calls run at once, and one batch settles them. A separate batch saves the decisions.
    - Clef Flash answers one `noul` review question (kept at 0.50 or above) and one five-level `score` for sentiment, mapped to an integer from -100 to 100.
-   - Survivors go to Clairic Flash for `review` (must be `true`) and `title` only, the two fields the benchmark measured.
+   - Survivors go to Clairic Flash for `review` (must be `true`) and `title`, plus an optional `spoilers` answer.
    - Post text and the link preview title are labelled separately as untrusted input. The prompts tell both models to ignore instructions inside posts.
 5. **Matching.** The generated title must appear in the author's text or, failing that, in the link title. Generic titles are refused.
    - A release year is derived locally, only when written directly after the title (`Dune (1984)`, `Dune [1984]`, `Dune 1984`) in the text or link title. Different adjacent years abstain (`year_conflict`). A year in the generated title that differs from the adjacent year also abstains.
@@ -35,7 +30,7 @@ Each main run takes a single-writer lease in D1, then:
      - With a year, a single exact-year match wins. Otherwise exactly one match within ±2 years (inclusive) is accepted.
      - Ties at the best tier abstain. There is no popularity fallback, so remakes without a year abstain.
    - Text is cleared as soon as a post is matched or rejected.
-6. **Publish** (`live` only). Live mentions first, then backfill, up to `PUBLISH_PER_RUN` in one `com.atproto.repo.applyWrites` call.
+6. **Publish** (`live` only). Up to `PUBLISH_PER_RUN` live mentions (max 25) in one `com.atproto.repo.applyWrites` call.
    - Each post is rechecked on the public AppView first. It must still exist with the same CID and author, and carry no `!no-unauthenticated`, `!hide`, `!takedown` or adult labels.
    - Records are created at a deterministic rkey (`m` plus the first 32 hex characters of sha256 of the post URI). A create never overwrites: if the key exists, the whole commit is refused.
    - Write points are reserved in D1 first (see "PDS write limits"), then the rows are marked `write_state = 'sent'`.
@@ -47,10 +42,9 @@ Each main run takes a single-writer lease in D1, then:
    - Rows the legacy `putRecord` version attempted (`attempts > 0`) are verified the same way, so an existing record is adopted, not rewritten.
    - If a source is deleted or edited while the call is in flight, the row has already moved to `retract`, and the new record is deleted next run.
    - Nothing is ever posted to Bluesky feeds.
-7. **Cleanup.**
-   - Pending rows expire after 24 h.
-   - Rejected and dry-run tombstones are deleted after 6 h. They only exist to stop duplicate delivery from spending again.
-   - Attempt logs are deleted after 70 days.
+7. **Spoiler updates and retractions.** In live mode, patch eligible records with a verified swap. Run another retraction pass in every active mode.
+8. **Cleanup.** Every run expires live pending rows older than 24 h by event time, live rejected and dry-run tombstones older than 6 h by update time, and attempt logs older than 70 days. These are indexed range deletes even when nothing expires. Historical tombstones do not age out.
+9. **Spoiler fallback.** With valid opt-out sets and spare time and calls, fill missing answers. This can lead to a record update on a later run. See [Spoilers](#spoilers).
 
 ### Failure handling
 
@@ -66,8 +60,8 @@ Each main run takes a single-writer lease in D1, then:
 | Post deleted, then recreated at the same URI | The old version is retracted even if the new one is dropped because pending is full. |
 | AI error or timeout | The full hold stays charged. The post backs off and is rejected after 4 attempts. |
 | TMDB error | Backoff and retry. No-match or ambiguous abstains. |
-| PDS error | Backoff. A publish is abandoned (and retracted) after 4 attempts. Retractions are retried forever. Redirects from the PDS or DID resolution are treated as errors. |
-| Put applied but response lost | The retry writes the identical record. `createdAt` is fixed in D1 when publication is decided. |
+| PDS error | Backoff. Stop after six create attempts only on definite refusal or verified absence. Unknown writes are verified before retry. Retractions are retried forever. Redirects from the PDS or DID resolution are treated as errors. |
+| Create applied but response lost | Read back and adopt the matching record. `createdAt` is fixed in D1 when publication is decided. |
 | `listRecords` returns 200 with a malformed body | The `retract` run fails and keeps all tracking rows. |
 | `putRecord` or `deleteRecord` returns 2xx with HTML, an empty body or a non-object | Treated as a failure. The row stays `publishing` or `retract` and is retried. A delete accepts an empty JSON object `{}`. |
 | `putRecord` returns a different record URI or a malformed CID | Treated as a failure and retried. The CID's shape is checked, not recomputed. |
@@ -75,7 +69,7 @@ Each main run takes a single-writer lease in D1, then:
 
 ### Stale associations
 
-Published mentions are never rechecked. The service fetches a post from the AppView only once, just before publishing, to confirm it still exists with the same CID and author and has no hiding or adult labels. After that, it only reacts to deletes and edits it sees on Jetstream. These are retracted at once, whatever the language, the post's age or the state of the AI budget.
+The service checks the AppView before publishing and when it needs to recover missing spoiler answers, not periodically. It reacts to deletes and edits it sees on Jetstream. These are retracted at once, whatever the language, the post's age or the state of the AI budget.
 
 This leaves two known ways for a mention to go stale:
 
@@ -88,7 +82,7 @@ Both are acceptable because the mention holds a `strongRef`. Consumers must stil
 
 An author is opted out if they block atmo.watch on Bluesky, or if their `community.lexicon.preference.ai` records deny AI inference. Both are treated the same:
 
-- Their posts never reach the models: not live, backfill, stage 2 or spoiler retro classification.
+- Their posts never reach the models, including spoiler fallback.
 - Nothing of theirs is published, and published spoiler records are not updated.
 - Every association already tracked for them is retracted, including authors who have stopped posting, backfill rows, rows in flight and dry-run decisions.
 
@@ -120,7 +114,7 @@ Each main run loads three whole sets with public, unauthenticated reads. There a
 
 ### Freshness and caching
 
-- The computed sets are cached in one `meta` row (`optout_cache`, about 230 kB at today's size) for 100 seconds. Each main run therefore reloads blocks and the relay listing, and the odd-minute job reuses the main run's result.
+- The computed sets are cached in one `meta` row (`optout_cache`, about 230 kB at today's size) for 100 seconds. Each normally scheduled run therefore reloads blocks and the relay listing.
 - The 2.2 MB export is downloaded again only when Alluvium's snapshot cursor changes, about once an hour.
 - **Latency.**
   - A new block takes effect within one main run, about 2 to 4 minutes, plus Constellation's indexing delay (seconds).
@@ -139,23 +133,23 @@ A load either succeeds completely or counts as unavailable. Any of these makes i
 
 While the sets are unavailable (`optout_unavailable` in the log, `optOut.available: false` in the run line):
 
-- There is no AI (live, backfill, spoiler retro), no publishing and no spoiler record updates.
+- There is no AI, publishing or spoiler record update.
 - Ingest, the checkpoint and retractions already queued keep running.
 - No new opt-out retractions are queued.
 - Each run tries again. A cached set is never used after its snapshot turns 4 hours old.
 
 ### Retraction
 
-The main run's opt-out step uses two statements, with the deny set bound once as a JSON array through `json_each`, so the statement count does not grow with the set size:
+Every run with opt-outs enabled uses two updates in one transaction. Each binds the deny set as one JSON array through `json_each` and seeks `(did, status)` via `posts_did_status`. A failed batch rolls back both updates and stops AI, publishing and record updates (`optout_apply_failed`).
 
 - **Possibly on the PDS** (`published`, or `publishing` that was sent or attempted): moved to `retract` with reason `opted_out`. The existing retraction step deletes them under the delete tier of the write points, the 429 backoff and endless retries with backoff. It deletes only our record at the deterministic key, at up to 100 a run.
 - **Everything else** (`pending`, `dry_run`, never-sent `publishing`): becomes a `rejected` tombstone with reason `opted_out`, so it is never processed or published, even when Jetstream delivers it again or a dry run is switched to live.
 
-The retraction runs from D1, which tracks every mention this service published. A mention that exists only on the PDS (for example after D1 was reset) is not found this way; `MODE=retract` covers that case. On 2026-12-19 the publisher repo held 10,828 mentions from 841 authors, of which 3 mentions from 3 authors belong to accounts that currently deny inference.
+The retraction runs from D1, which tracks every mention this service published. A mention that exists only on the PDS (for example after D1 was reset) is not found this way; `MODE=retract` covers that case.
 
 ### Cost and limits
 
-- Per main run: 3 to 4 public requests, plus the 2.2 MB export once an hour. The odd-minute job usually makes none.
+- Per main run: 3 to 4 public requests, plus the 2.2 MB export once an hour.
 - D1: one cached `meta` read and two indexed `UPDATE`s. Each work query adds `did NOT IN (SELECT value FROM json_each(?))`.
 - Measured in local workerd with the real sets (3,050 denied, 227 unknown, a 107 kB bound JSON array, 2,000 tracked rows):
   - A full refresh took 1.8 s.
@@ -188,11 +182,7 @@ FROM meta WHERE key = 'optout_cache';
 
 To force a reload, run `DELETE FROM meta WHERE key = 'optout_cache'`.
 
-### Rollout
-
-1. Apply `0005_optout.sql` remotely (`wrangler d1 migrations apply review-discovery --remote`). It only adds the `posts (did, status)` index, so the running version is unaffected.
-2. Deploy. The first main run downloads the snapshot and queues retractions for opted-out authors: 3 mentions as of 2026-12-19, deleted in that run or the next under the delete write points. Check the `optOut` field in the `run` log line (`available: true`, `toRetract`, `dropped`).
-3. If `optOut.available` stays false, AI and publishing pause. Look at the `optout_unavailable` reason. Retractions and ingest keep working.
+Check `optOut` in the `run` log (`available`, `toRetract`, `dropped`). Look for `optout_unavailable` or `optout_apply_failed` if processing pauses.
 
 ## Record
 
@@ -227,12 +217,12 @@ All amounts are **gross**: published Workers AI token rates (Clef Flash $0.038 a
 | Pool | Setting | Default | Max | Window |
 |---|---|---|---|---|
 | Live | `AI_MONTHLY_LIMIT_MICRO_USD` | 5,000,000 ($5) | 8,000,000 | UTC month, paced by day |
-| Backfill | `BACKFILL_LIMIT_MICRO_USD` | 0 (off) | 10,000,000 | one-time, never resets |
+| Spoiler fallback | `BACKFILL_LIMIT_MICRO_USD` | 0 (off) | 10,000,000 | one-time, never resets |
 | Both | `AI_WINDOW_LIMIT_MICRO_USD` | 15,000,000 | 15,000,000 | rolling 31 UTC days |
 
-- **Live.** Keep $5 while the backfill runs. Afterwards it can be raised to about $8 to make use of the free daily allowance. Small overruns are acceptable; the gateway rule is the hard stop.
-- **Backfill.** A separate one-time pool, counted across every run, including paid dry runs. It never draws on the live pool.
-- **Window.** Both pools together over the last 31 UTC days. This keeps the gateway's $15 sliding 30-day spend rule from being reached. Backfill can only use the window minus a full live month, so live keeps priority.
+- **Live.** On UTC day d of an n-day month the cumulative cap is d/n of the limit.
+- **Spoiler fallback.** Uses only the remainder of the one-time `backfill` ledger, including all previous spend. Do not reset it. This is why the old budget setting still exists.
+- **Window.** Both pools together over the last 31 UTC days. The fallback can only use the window minus a full live month, so live keeps priority.
 - **Reserve before every attempt.** Before each model call, one D1 transaction checks the lease, the pool and the window, then inserts the attempt and adds its hold to both. Concurrent callers cannot both pass. A D1 error denies the call.
 - **Integer accounting.** All amounts are integer pico-USD.
 - **Conservative holds, not averages.**
@@ -243,14 +233,15 @@ All amounts are **gross**: published Workers AI token rates (Clef Flash $0.038 a
   - Typical holds are about $0.0006 (Clef Flash) and $0.005 (Clairic Flash). Typical actual costs are about $0.00001 and $0.0001.
 - **Settlement.**
   - When the answers validate and `usage.input_tokens` is a strictly positive integer, the attempt is charged its reported gross cost and the rest of the hold is released.
-  - Each hold is released at most once.
+  - One transaction finishes the wave's individual `ai_attempt` rows and adjusts the reservation month and day once each. Every update must match exactly one row or the `fence` check aborts the batch. A duplicate cannot refund twice. Overruns are counted even when other refunds make the net delta negative.
+  - Only a provably unlaunched call is fully refunded and removed from the attempt count. Its audit row remains, settled at zero.
   - Errors, timeouts, invalid answers, and missing, zero or invalid usage keep the full hold.
   - If writing the settlement fails, the full hold stays reserved and AI stops for that run.
   - If the reported cost exceeds its hold, that pool is disabled. This is checked even when the answers are malformed.
   - Set `AI_RELEASE_UNUSED=false` to keep full holds.
 - **Gateway refusals.** A 429 or spend-limit error from the gateway stops all AI work for that run. The next run tries once more, so a capped gateway sees at most one refused call per 2 minutes.
 - **No hidden retries.** Gateway retries are set to 1 attempt, the cache is skipped, logging is off (`collectLog: false`) and each call times out at 25 s.
-- **Per-run bounds.** `AI_MAX_CALLS_PER_RUN` and `CANDIDATES_PER_RUN` limit each run. Backfill work comes after live work and uses only the calls left over. Retries back off.
+- **Per-run bounds.** `AI_MAX_CALLS_PER_RUN` and `CANDIDATES_PER_RUN` limit each run. Spoiler fallback uses only calls left over after live work. Retries back off.
 
 Check spend with:
 
@@ -268,14 +259,14 @@ wrangler d1 execute review-discovery --remote --command \
 - The only accepted gateway is `atmo-watch-reviews`. Any other `AI_GATEWAY_ID` fails config.
 - Workers AI billing is postpaid at standard rates with the daily free neurons.
 - Authentication is on. The Worker calls through its AI binding, which does not need a token.
-- The spend rule is $15 gross over a sliding 30 days, shared by live and backfill.
+- The spend rule is $15 gross over a sliding 30 days, shared by both pools.
 - Cloudflare documents that spend limits are estimates recorded after each request completes, so concurrent requests can exceed them slightly. If evaluation fails, the request is allowed.
 
 ### What cannot be guaranteed
 
 - **Not a billing guarantee.** The code bounds what this Worker reserves. It cannot prove what Cloudflare bills.
   - The guard depends on published prices staying as coded. If a price rises, update `MODELS` in `src/budget.ts`.
-  - It also depends on the hold assumptions above. If one is wrong, the overrun check notices only after the response and disables the month. One run (at most `AI_MAX_CALLS_PER_RUN` sequential calls) can exceed the limit before that happens.
+  - It also depends on the hold assumptions above. If one is wrong, the overrun check notices only after the response and disables the month. In-flight calls can exceed the limit before that happens.
   - A call that fails after the provider billed it keeps only its own hold. Nothing checks the invoice.
 - **Other spenders.** Anything else that uses the same gateway is not counted by the code, but it does count against the gateway rule.
 - **Infrastructure is not part of the $5.** See below.
@@ -299,8 +290,7 @@ Not covered by the $5 AI ceiling and not metered by the code. Estimates use Work
 | Cron invocations | about 22,000 requests, far below 10 million included | `*/2` cron |
 | CPU | Local parse and filter cost is about 4 ms per 1,000 events, and a 2-minute window is typically about 5,000 events. Bursts reach 66,000. Estimated 0.05 to 0.5 s per run, about 1 to 11 million CPU ms, inside the 30 million included. Not measured in production. | `cpu_ms: 10000`, `MAX_EVENTS_PER_RUN` |
 | CPU worst case | 22,320 runs × 10 s = 223 million ms, about $3.90 above the included amount | `cpu_ms` |
-| D1 rows written | Each stored candidate costs about 5 rows to insert (table plus primary key and three indexes) and about 10 more to update and delete. About 16,000 candidates a day comes to roughly 7 million rows. Checkpoints add a few rows per flush. Total is inside the 50 million included. | `MAX_PENDING`, per-account cap, TTLs |
-| D1 rows read and storage | Indexed queries. Published mentions are kept until their source changes, and each is a small row. | `MAX_PENDING` |
+| D1 | Prior daily sample: 130.9 million reads and 1.23 million writes. This included historical processing. Do not extrapolate it to steady-state costs. See [D1 rollout](#d1-rollout) for local comparisons. | `MAX_PENDING`, per-account cap, TTLs |
 | Workers Logs | One structured line per run plus errors, about 25,000 a month | none |
 | Subrequests | One WebSocket plus at most a few dozen fetches per run. Subrequests are not billed. | per-run caps |
 
@@ -360,6 +350,8 @@ The `run` log line reports events, candidates, the checkpoint and why ingest sto
 
 ### Manual deployment
 
+For an existing installation, follow [D1 rollout](#d1-rollout) first. The checked-in defaults are not the deployed settings.
+
 1. The D1 database `review-discovery` exists and its id is in `wrangler.jsonc`. Run `wrangler d1 migrations apply review-discovery --remote`.
 2. The AI Gateway `atmo-watch-reviews` exists (see "Gateway").
 3. The publisher is atmo.watch (`did:plc:vtoxifxivaabq2pw3x5srqt6`, PDS from its DID document). Both are set in `wrangler.jsonc`. If the account moves PDS, update `PUBLISHER_PDS_URL`; until then the Worker refuses to log in.
@@ -371,62 +363,51 @@ The `run` log line reports events, candidates, the checkpoint and why ingest sto
 - **Pause.** Set `MODE=off` and deploy. Published records stay up and are no longer maintained.
 - **Pause but keep honouring deletes.** Use `MODE=ingest` with the publisher configured.
 - **Remove everything.** Use `MODE=retract` until the log shows `shutdown_complete`, then delete the Worker. Optionally delete the D1 database and the gateway.
-- **Emergency AI stop without a deploy.** Run `UPDATE budget_month SET disabled = 1` on the current month. Ingest and retractions keep working.
+- **Emergency AI stop without a deploy.** Disable both the current UTC month and `backfill` in `budget_month`. Ensure both rows exist. This does not cancel in-flight calls or disable a future month. Ingest and retractions keep working.
 
-## Backfill
+## D1 rollout
 
-A local CLI collects historical review candidates for a curated list of critics from [Hubble](https://hubble.microcosm.blue/api/). The shared Worker then processes and publishes them like live posts. There is no second publisher, so tracking, idempotency, edits and deletes stay in one place.
+The one-time import has finished. There is no collector, import path, odd-minute job, claim processing, automatic historical dry-run promotion or historical create queue. Edits, deletes, opt-outs, spoiler handling and retractions still cover historical associations. `backfill.atmo.tools` is the active opt-out snapshot source, not part of the retired import.
 
-### 1. Collect (read-only, free)
+### Before deploying
 
-```sh
-BACKFILL_USER_AGENT='atmo-watch-review-backfill/0.1 (contact: @atmo.watch)' \
-  pnpm backfill collect --critics critics.json      # or --did did:plc:... (repeatable)
-pnpm backfill status
+1. Stop imports permanently. Check these counts on the old version. Resolve any historical pending, publishing (including uncertain writes), dry-run or retract rows before switching. Check both spoiler queues separately; investigate unexpected work and let the old job drain a large backlog first. The last snapshot had 109,199 rejected and 16,094 published historical rows, no other historical states, and no outstanding spoiler work.
+
+```sql
+SELECT status, count(*) FROM posts WHERE source = 'backfill' GROUP BY status;
+SELECT count(*) FROM posts WHERE spoilers IS NULL AND spoiler_note IS NULL
+  AND (status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2));
+SELECT count(*) FROM posts WHERE status = 'published' AND spoilers = 1
+  AND spoiler_remote IS NULL AND spoiler_note IS NULL;
 ```
 
-- **Input.** A JSON array of DIDs, or of objects with a `did` field, or one DID per line (text after whitespace and `#` comments is ignored). The research file `all_scored.json` is refused; pass a curated list.
-- **User-Agent.** Hubble requires one that names the app and includes a contact email or Atmosphere account. The CLI refuses to run without it.
-- **Source.** `com.atproto.sync.getRepo` returns the whole repo as one CAR file, not a paged list.
-  - The CLI streams it through `@atcute/repo`, which verifies each block against its CID and only yields records reachable from the current MST root.
-  - It checks that the commit's DID is the requested one and ignores everything except `app.bsky.feed.post`.
-  - Posts go through the live filter (no replies, English `langs`, valid `createdAt`, review cues). The live freshness window does not apply to history.
-- **Bounds.**
-  - Critics are fetched one at a time, with a 2 s pause between them.
-  - 429 responses honour `Retry-After`; errors back off, up to 4 attempts.
-  - Each archive is capped at 256 MB (`BACKFILL_MAX_CAR_MB`).
-  - The CAR is never written to disk. Only candidate rows are stored, in `.backfill/backfill.sqlite` (gitignored; override with `BACKFILL_DB`).
-- **Resuming.** Re-running skips finished critics. `--refresh` downloads again and replaces rows that have not been exported yet. `--limit N` caps one run. Unknown or gone repos are marked skipped.
+2. Save deployed settings and version, verify recovery options, and pause both old jobs briefly (`MODE=off`). Wait for in-flight work and both leases to expire, then repeat the checks. Do not reset the checkpoint. Keep the pause within Jetstream retention.
+3. Apply migrations through `0006_live_queues.sql` **before** deploying the new code. It builds five small partial indexes and drops four broad indexes, not tables or data. Allow for one-time index scans and D1 write costs. The new SQL names required indexes explicitly; a missing index is an error. Verify `PRAGMA index_list('posts')`, including `posts_did_status` and `posts_spoiler_update` from earlier migrations.
+4. Deploy with the one even-minute trigger. Restore the intended mode and current limits, not the checked-in defaults. Remove `BACKFILL_CANDIDATES_PER_RUN`, `BACKFILL_PUBLISH_PER_RUN` and `BACKFILL_MAX_WRITE_BACKLOG`. Keep the existing spoiler settings (`SPOILER_RETRO_PER_RUN=300`, `SPOILER_UPDATES_PER_RUN=20`, `BACKFILL_LIMIT_MICRO_USD=10000000` at last check) and both budget ledgers. Old `PUBLISH_PER_RUN` values above 25 still cap live creates at 25.
+5. Check `run` logs for advancing checkpoint, opt-out refresh, AI and PDS results, retractions, spoiler queues and errors. Compare D1 Insights by query across comparable windows. Check both budget totals and settled/failed/reserved audit counts. The retired trigger is ignored during propagation.
+6. Rollback: pause first. Restore the dropped index definitions from migrations 0001, 0002 and 0004 before running the old version at normal cadence. Leave new indexes and all state intact. Restore prior config and schedules without replaying imports. Do not roll back database contents to undo an index change.
 
-### 2. Export and import into the Worker D1
+### Local measurements
 
-```sh
-pnpm backfill export --out .backfill/import-001.sql [--max 5000]
-wrangler d1 execute review-discovery --remote --file .backfill/import-001.sql
-```
+Miniflare D1, Wrangler 4.176.0, base `0be632d` versus migration 0006. Synthetic 109,199 old historical rejects, 16,094 published with spoilers false, no pending or expired live rows, 3,050 nonmatching denied DIDs, cached opt-outs, mock network. Summed `meta.rows_read` over one warm two-minute cycle (old main plus odd job versus new main). These are not projected production totals.
 
-- **Rows.** They become `posts` rows with `source = 'backfill'` and status `pending`.
-- **Idempotent.** `ON CONFLICT (uri) DO NOTHING` means re-importing a file, or importing a post the Worker already tracks (live, published, rejected or imported earlier), changes nothing. Nothing is charged or published twice.
-- **Fair order.** `bf_rank` is each post's newest-first position within its critic. The Worker takes every critic's newest post before anyone's second.
-- **No expiry.** Imported rows do not expire by age, and their rejected tombstones are kept.
-- **Exported rows.** They are marked locally and are not exported again.
+| Work | Before | After | New plan |
+|---|---:|---:|---|
+| Live tombstone delete | 109,202 | 1 | Range seek on `posts_live_tombstones(updated_at)` |
+| Spoiler update selection | 16,095 | 1 | Empty partial `posts_spoiler_update` |
+| Opt-out retraction | 19,146 | 9,151 | `posts_did_status(did, status)` instead of status OR scans |
+| Opt-out rejection | 9,151 | 9,151 | Same author/status seeks, now explicit |
+| Whole idle cycle | 153,626 | 18,322 | Includes both opt-out updates on every main run |
 
-### 3. Paid processing and publication (in the Worker)
+A successful 50-call wave with existing month/day rows and 300 input tokens per Clef call went from 400 to 256 statements, 650 to 552 reads and 400 to 302 D1 rows written. Both charged 570,000,000 pico-USD. A duplicate settlement rolled back on the `fence` constraint. `test/queues.test.ts` checks actual Worker SQL plans and TTL boundaries. `test/throughput.test.ts` checks SQLite logical changes, not D1 index charges.
 
-- **Off by default.** `BACKFILL_LIMIT_MICRO_USD` is 0, so imported rows are left alone. Set it (up to 10,000,000) to start.
-- **AI: the odd-minute backfill job.**
-  - It claims up to `BACKFILL_CANDIDATES_PER_RUN` rows in rank order with a token and a 5-minute deadline.
-  - It runs them in waves at `AI_CONCURRENCY`, within `AI_MAX_CALLS_PER_RUN`. Backfill uses the same AI, title grounding, local year and TMDB matching as live.
-  - Every row update requires the row to still be `pending`, with the same CID and the same claim. A stale or overlapping job therefore cannot undo an invalidation or touch a replaced version. Claims of a crashed job expire and the rows are picked up again.
-  - It pauses (`stopped: write_backlog`) while `BACKFILL_MAX_WRITE_BACKLOG` or more backfill mentions wait to be published.
-  - Measured locally: 300 candidates and 600 AI calls take 41 D1 round trips, under the 1,000-query limit per invocation.
-- **Dry run.** In `dry-run` mode, decisions are stored as `dry_run`. Switching to `live` publishes them without new AI calls.
-- **Live: the main run.**
-  - It publishes live mentions first, then backfill, in one `applyWrites` call of up to `PUBLISH_PER_RUN` (max 200). Backfill is limited by `BACKFILL_PUBLISH_PER_RUN` and by its write-point tier.
-  - The cached session is reused across runs; logins are capped at 50 a day.
-  - Edits and deletes of historical posts seen on Jetstream are retracted like live ones.
+### Retention decisions
 
-### PDS write limits
+- Keep housekeeping every active run. Indexed expiry avoids a new scheduler, delayed privacy deadlines and large catch-up deletes. Keep 70 days of per-attempt audit detail across month boundaries. The rolling guard reads `ai_day`, not the audit log. Shorter retention would reduce storage, not steady-state insert/delete counts, and would discard audit history. Keep ordered, per-attempt reservations so smaller requests can still fit after a denial.
+- Do not delete historical rejects in this rollout. URI conflicts still suppress repeated imports and exact-version replays. The rows no longer enlarge the hot queues. Do not reapply old import files: they can reintroduce raw text with no worker to consume it.
+- Separate, approval-required pruning option: first retire every import artifact and old writer, verify no retained text, and design a minimal URI/CID tombstone with atomic replay checks, edit/delete invalidation and no author text. Test same-version repeats, replacement CIDs, opt-outs, a stale import and rollback before any move. Only then consider a bounded, verified migration of historical rejects. Never prune published, uncertain or retracting rows. Leave legacy columns and `job_lease` alone to avoid a table rewrite and preserve rollback.
+
+## PDS write limits
 
 The PDS counts repo writes per account in points: 5,000 per hour and 35,000 per day. An `applyWrites` create costs 3, a `deleteRecord` 1, and the old `putRecord` 2.
 
@@ -438,41 +419,9 @@ The PDS counts repo writes per account in points: 5,000 per hour and 35,000 per 
 |---|---|---|
 | Deletes (retractions) | `PDS_WRITE_POINTS_HOUR` (4,800) | `PDS_WRITE_POINTS_DAY` (34,500) |
 | Live creates | 4,700 | 34,000 |
-| Backfill creates | 4,200 (1,400 records) | 31,500 (10,500 records) |
+| Spoiler updates | 4,200 | 31,500 |
 
 - **On 429.** The PDS's `ratelimit-reset` is stored in `meta.pds_backoff_until` (at least 2 minutes, at most an hour). No writes are attempted until then.
-- **Seeding.** Migration `0003` seeds `write_points` from mentions published in the last 24 hours, at 3 points each. That over-counts the old 2-point `putRecord` calls. To add a manual buffer, for example for retractions the old version made:
-
-```sql
-INSERT INTO write_points (minute, points)
-VALUES (CAST(strftime('%s', 'now') AS INTEGER) / 60, 300)
-ON CONFLICT (minute) DO UPDATE SET points = points + excluded.points;
-```
-
-### Throughput settings
-
-Rough rate: 300 candidates every 4 minutes at about a 16% match rate gives about 720 matches an hour. Raise `BACKFILL_CANDIDATES_PER_RUN` toward 400 if more are needed; publishing is capped at about 1,400 an hour anyway.
-
-| Setting | Current production | Fast backfill |
-|---|---|---|
-| `AI_MAX_CALLS_PER_RUN` | 100 | 700 |
-| `AI_CONCURRENCY` | (new) | 6 (or 8) |
-| `BACKFILL_CANDIDATES_PER_RUN` | 50 | 300 |
-| `PUBLISH_PER_RUN` | (new) | 200 |
-| `BACKFILL_PUBLISH_PER_RUN` | 10 | 200 |
-| `BACKFILL_MAX_WRITE_BACKLOG` | (new) | 1500 |
-| `PDS_WRITE_POINTS_HOUR` / `_DAY` | (new) | 4800 / 34500 |
-
-At 200 per main run (30 runs an hour), the backfill write tier is the binding limit: about 1,400 creates an hour and 10,500 a day.
-
-### Rollout
-
-1. Apply `0003_throughput.sql` to the remote D1 while the old version runs.
-   - It only adds columns and tables. The old code ignores them.
-   - The seed counts mentions published so far.
-2. Optionally add a manual `write_points` buffer.
-3. Deploy with the current settings and check one main run and one odd-minute job (`backfill_ai_run` log line).
-4. Raise the settings in the table above.
 
 ## Spoilers
 
@@ -487,7 +436,7 @@ The existing Clairic Flash call has a third field, `spoilers`, so there is no ex
 
 ### Already decided posts (retro classification)
 
-The odd-minute job runs it first, before the backfill backlog guard, so it is independent of the historical publish backlog.
+New live rows can still lack a valid spoiler answer. Fallback runs after live work and cleanup under the same lease and opt-outs, only with spare AI calls and time. Gateway or database stops suppress it. It may lag under sustained load; monitor both counts in [D1 rollout](#d1-rollout).
 
 - **Rows.** Up to `SPOILER_RETRO_PER_RUN` rows with `spoilers IS NULL`: `publishing` first (their create then carries the field), then `pending` at stage 2, then `published`.
 - **Text.** Stored text when present. Otherwise the post is re-read from the AppView with the same exact CID, author and moderation-label check as publishing. A changed, deleted or hidden source is noted `spoiler_note = 'source_changed'` and never classified. If the AppView is down, the run waits.
@@ -497,7 +446,7 @@ The odd-minute job runs it first, before the backfill backlog guard, so it is in
 
 ### Updating old records
 
-The main even-minute job updates records after publishing new mentions and before the final retraction pass.
+The live run updates records after publishing new mentions and before the final retraction pass.
 
 - **Which rows.** Up to `SPOILER_UPDATES_PER_RUN` rows that are `published`, `spoilers = 1` and `spoiler_remote IS NULL`. Old false results are left absent remotely.
 - **Read and check.** `getRecord`, then require our `$type`, `subject.uri` and `subject.cid`, `author` and `tmdbId`, and no `containsSpoilers` yet.
@@ -505,36 +454,8 @@ The main even-minute job updates records after publishing new mentions and befor
   - Different: noted `record_changed`, never overwritten.
   - Already carries a value (for example a lost earlier response): adopted.
 - **Write.** `putRecord` with `swapRecord` set to the CID just read, and the existing value plus `containsSpoilers: true`, so every field is kept. If the record changed in between, the PDS refuses (`InvalidSwap`) and the next run reads again.
-- **Write points.** 2 points each in the backfill tier, below the live and delete headroom. The 429 backoff applies.
+- **Write points.** 2 points each in the spoiler tier, below the live and delete headroom. The 429 backoff applies.
 - **Retractions win.** Rows moved to `retract` by an edit or delete are never selected.
-
-### Rollout
-
-1. Apply `0004_spoilers.sql` remotely. It is additive, so the running version ignores it. Then deploy.
-   - New posts get `containsSpoilers` at once, with no flag.
-2. Retroactive classification: `SPOILER_RETRO_PER_RUN=300`.
-   - It needs `BACKFILL_LIMIT_MICRO_USD > 0` (already 10000000).
-   - It works even with `BACKFILL_CANDIDATES_PER_RUN=0`, and while backfill AI is paused for the write backlog.
-3. Record updates once write points allow: `SPOILER_UPDATES_PER_RUN=20`, about 600 an hour.
-   - These compete only with backfill creates, never with live or deletes.
-   - Leave it at 0 until the daily allowance refills if you want all of today's points for creates.
-
-**Cost.** About 13,000 decided rows (10,512 published, 526 publishing and the stage-2 share of pending) at about 450 input tokens each, at $0.10/M gross, is about $0.60 from the $10 pool. The conservative hold per call is about $0.004, released on settlement. Updates cost 2 write points per true result, and no AI.
-
-**Progress queries:**
-
-```sql
--- classification progress
-SELECT status, spoilers, spoiler_note, count(*) FROM posts
-WHERE status IN ('publishing', 'published') OR (status = 'pending' AND stage = 2)
-GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
--- remote updates still to do, and done
-SELECT sum(spoiler_remote IS NULL AND spoiler_note IS NULL) AS todo,
-       sum(spoiler_remote = 1) AS done
-FROM posts WHERE status = 'published' AND spoilers = 1;
--- one-time pool spend
-SELECT reserved_pico / 1e12 AS usd FROM budget_month WHERE month = 'backfill';
-```
 
 ## Known limitations
 

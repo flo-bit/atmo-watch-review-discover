@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { REFRESH_MS, loadOptOuts, preferenceVerdict } from '../src/optout';
 import { parseConfig } from '../src/config';
-import { runBackfillAi, runOnce } from '../src/run';
+import { runOnce } from '../src/run';
 import { mentionRkey, postUri } from '../src/util';
 import { createDb } from './d1';
 import { AUTHOR, FakeAi, FakeJetstream, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet } from './helpers';
@@ -167,8 +167,7 @@ function setup(over: Record<string, string | undefined> = {}, ai = new FakeAi())
 		ai,
 		js,
 		env: e,
-		main: (now = clock()) => runOnce(e, { jetstream: js, ai, fetch, now, log: quiet }),
-		odd: (now = clock()) => runBackfillAi(e, { ai, fetch, now, log: quiet })
+		main: (now = clock()) => runOnce(e, { jetstream: js, ai, fetch, now, log: quiet })
 	};
 }
 
@@ -202,7 +201,6 @@ describe('opt-outs in the pipeline', () => {
 		s.js.frames = [ev({ seq: 1, rkey: 'live' }), ev({ seq: 2, rkey: 'ok', did: OTHER, cid: okCid })];
 		s.net.posts.set(postUri(OTHER, 'ok'), { cid: okCid, did: OTHER });
 		await seed(s, 'bf', 'pending', { source: 'backfill' });
-		await s.odd();
 		await s.main();
 		expect(s.fake.query<{ did: string; status: string }>("SELECT did, status FROM posts WHERE did = ?", AUTHOR).every((r) => r.status === 'rejected')).toBe(true);
 		expect(s.fake.query<{ n: number }>("SELECT count(*) AS n FROM posts WHERE did = ? AND status = 'published'", OTHER)[0].n).toBe(1);
@@ -250,15 +248,31 @@ describe('opt-outs in the pipeline', () => {
 		const gone = await seed(s, 'r', 'published');
 		s.fake.sqlite.prepare("UPDATE posts SET status = 'retract' WHERE uri = ?").run(gone.uri);
 		s.js.frames = [ev({ seq: 1, rkey: 'live' })];
-		const odd = await s.odd();
 		const r = await s.main();
-		expect(odd.stopped).toBe('optout_unavailable');
 		expect(r.optOut).toMatchObject({ available: false });
 		expect(s.ai.calls.length).toBe(0);
 		expect(s.net.applyCalls).toBe(0);
 		expect(s.net.putCalls.length).toBe(0);
 		expect(r.events).toBe(1);
 		expect(s.net.pdsRecords.has(gone.key)).toBe(false);
+		expect(s.net.pdsRecords.has(pub.key)).toBe(true);
+	});
+
+	it('rolls back both denial statements and fails closed if the second fails', async () => {
+		const s = setup({ BACKFILL_LIMIT_MICRO_USD: '10000000', SPOILER_RETRO_PER_RUN: '10', SPOILER_UPDATES_PER_RUN: '10' });
+		const pub = await seed(s, 'pub', 'published', { source: 'backfill' });
+		await seed(s, 'post', 'pending', { did: OTHER });
+		await seed(s, 'publish', 'publishing', { did: OTHER });
+		await seed(s, 'spoiler', 'published', { did: OTHER, spoilers: 1 });
+		s.net.blockers = [AUTHOR];
+		s.fake.beforeStatement = (sql) => {
+			if (sql.includes("SET status = 'rejected'")) throw new Error('D1 unavailable');
+		};
+		await s.main();
+		expect(statusOf(s, pub.uri).status).toBe('published');
+		expect(s.ai.calls).toHaveLength(0);
+		expect(s.net.applyCalls).toBe(0);
+		expect(s.net.putCalls).toHaveLength(0);
 		expect(s.net.pdsRecords.has(pub.key)).toBe(true);
 	});
 

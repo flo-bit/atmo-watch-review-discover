@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { runClef } from '../src/ai';
-import { budgetStatus, reserve, settle } from '../src/budget';
+import { budgetStatus } from '../src/budget';
 import { acquireLease, getCheckpoint } from '../src/db';
 import { MAX_QUEUE_BYTES, wsToStream } from '../src/jetstream';
 import { listMentionRkeys, login } from '../src/publisher';
 import { runOnce } from '../src/run';
 import { mentionRkey, postUri } from '../src/util';
 import { createDb } from './d1';
-import { AUTHOR, FakeAi, FakeJetstream, PDS, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet } from './helpers';
+import { AUTHOR, FakeAi, FakeJetstream, PDS, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet, runClef, reserve, settle } from './helpers';
 
 const URI = (rkey: string) => postUri(AUTHOR, rkey);
 const END = Date.parse('2026-12-31T23:00:00Z');
@@ -68,7 +67,7 @@ describe('AI settlement', () => {
 	it('fails closed when settlement cannot be written', async () => {
 		const { d1, fake } = await leased();
 		fake.beforeStatement = (sql) => {
-			if (sql.includes("status = 'settled'")) throw new Error('D1 down');
+			if (sql.includes('UPDATE ai_attempt')) throw new Error('D1 down');
 		};
 		const res = await runClef(d1, new FakeAi(), cfg, 'tok', 'state', END);
 		expect(res).toEqual({ ok: false, reason: 'db_error' });

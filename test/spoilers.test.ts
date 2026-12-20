@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BACKFILL_BUCKET, budgetStatus } from '../src/budget';
-import { runBackfillAi, runOnce } from '../src/run';
+import { runOnce } from '../src/run';
 import { mentionRkey, postUri } from '../src/util';
 import { createDb } from './d1';
 import { AUTHOR, FakeAi, FakeJetstream, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet, recordCid } from './helpers';
@@ -11,7 +11,7 @@ const SPOILER_TEXT = 'Watched Paddington 2, loved this film, the twist where the
 function setup(env: Record<string, string | undefined> = {}, ai = new FakeAi({ spoilers: (s) => s.includes('dies') })) {
 	const { d1, fake } = createDb();
 	const { fetch, net } = fakeNet();
-	const e = baseEnv(d1, { BACKFILL_LIMIT_MICRO_USD: '10000000', BACKFILL_CANDIDATES_PER_RUN: '0', SPOILER_RETRO_PER_RUN: '50', SPOILER_UPDATES_PER_RUN: '20', ...env });
+	const e = baseEnv(d1, { BACKFILL_LIMIT_MICRO_USD: '10000000', SPOILER_RETRO_PER_RUN: '50', SPOILER_UPDATES_PER_RUN: '20', ...env });
 	const js = new FakeJetstream([]);
 	return {
 		d1,
@@ -21,8 +21,7 @@ function setup(env: Record<string, string | undefined> = {}, ai = new FakeAi({ s
 		env: e,
 		js,
 		fetch,
-		odd: (now = clock()) => runBackfillAi(e, { ai, fetch, now, log: quiet }),
-		even: (now = clock()) => runOnce(e, { jetstream: js, ai, fetch, now, log: quiet })
+		run: (now = clock()) => runOnce(e, { jetstream: js, ai, fetch, now, log: quiet })
 	};
 }
 
@@ -65,7 +64,7 @@ describe('new posts', () => {
 		const s = setup({ SPOILER_RETRO_PER_RUN: '0', SPOILER_UPDATES_PER_RUN: '0' });
 		s.js.frames = [ev({ seq: 1, rkey: 'a', cid: c, text: SPOILER_TEXT })];
 		s.net.posts.set(postUri(AUTHOR, 'a'), { cid: c, did: AUTHOR });
-		await s.even();
+		await s.run();
 		const clairic = s.ai.calls.filter((x) => x.model.includes('clairic'));
 		expect(clairic.length).toBe(1);
 		expect(Object.keys(clairic[0].input.fields as object)).toContain('spoilers');
@@ -83,20 +82,38 @@ describe('new posts', () => {
 			const s = setup({ SPOILER_RETRO_PER_RUN: '0' }, new FakeAi({ spoilers: answer }));
 			s.js.frames = [ev({ seq: 1, rkey: 'a', cid: c })];
 			s.net.posts.set(postUri(AUTHOR, 'a'), { cid: c, did: AUTHOR });
-			await s.even();
+			await s.run();
 			const rec = [...s.net.pdsRecords.values()][0] as Record<string, unknown>;
 			expect(rec.containsSpoilers).toBe(expected);
 		}
 	});
 });
 
-describe('retro classification (odd-minute job)', () => {
+describe('fallback classification', () => {
+	it('recovers a missing live answer within the shared call limit, then updates the PDS', async () => {
+		const s = setup({ AI_MAX_CALLS_PER_RUN: '2' }, new FakeAi());
+		const c = cid();
+		s.js.frames = [ev({ seq: 1, rkey: 'a', cid: c, text: SPOILER_TEXT })];
+		const uri = postUri(AUTHOR, 'a');
+		s.net.posts.set(uri, { cid: c, did: AUTHOR, text: SPOILER_TEXT });
+		await s.run();
+		expect(s.ai.calls).toHaveLength(2);
+		expect(row(s.fake, uri)).toMatchObject({ status: 'published', spoilers: null });
+		s.ai.b.spoilers = true;
+		await s.run(clock(T0 + 120_000));
+		expect(row(s.fake, uri)).toMatchObject({ spoilers: 1, spoiler_remote: null });
+		await s.run(clock(T0 + 240_000));
+		expect(s.ai.calls).toHaveLength(3);
+		expect(row(s.fake, uri).spoiler_remote).toBe(1);
+		expect(s.net.putCalls).toHaveLength(1);
+	});
+
 	it('classifies published, publishing and stage-2 rows without rerunning matching or sentiment', async () => {
 		const s = setup();
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
 		const b = await seedPublished(s, 'b', 'Watched Paddington 2, no spoilers, just lovely', { status: 'publishing' });
 		const c = await seedPublished(s, 'c', 'Paddington 2 premise: a bear wants a pop-up book', { status: 'pending', stage: 2, storedText: true });
-		const r = await s.odd();
+		const r = await s.run();
 		expect(r.spoilers).toMatchObject({ yes: 1, no: 2 });
 		expect(s.ai.calls.every((x) => Object.keys(x.input.fields as object).join() === 'spoilers')).toBe(true);
 		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: 1, sentiment: 80, tmdb_id: 346648, status: 'published' });
@@ -109,22 +126,37 @@ describe('retro classification (odd-minute job)', () => {
 	it('charges the one-time backfill pool and is resumable', async () => {
 		const s = setup({ SPOILER_RETRO_PER_RUN: '2' });
 		for (const k of ['a', 'b', 'c', 'd', 'e']) await seedPublished(s, k, SPOILER_TEXT);
-		await s.odd();
+		await s.run();
 		expect(s.ai.calls.length).toBe(2);
-		await s.odd();
-		await s.odd();
-		await s.odd();
+		await s.run();
+		await s.run();
+		await s.run();
 		expect(s.ai.calls.length).toBe(5);
 		expect((await budgetStatus(s.d1, BACKFILL_BUCKET))!.reserved_pico).toBe(5 * 300 * 100_000);
 		expect(await budgetStatus(s.d1, T0)).toBeNull();
 	});
 
-	it('runs even when the historical publish backlog blocks backfill AI', async () => {
-		const s = setup({ BACKFILL_CANDIDATES_PER_RUN: '300', BACKFILL_MAX_WRITE_BACKLOG: '1' });
-		await seedPublished(s, 'a', SPOILER_TEXT, { status: 'publishing' });
-		const r = await s.odd();
-		expect(r.stopped).toBe('write_backlog');
-		expect(r.spoilers).toMatchObject({ yes: 1 });
+	it('does not launch fallback calls after a live gateway refusal', async () => {
+		const s = setup();
+		await seedPublished(s, 'a', SPOILER_TEXT);
+		s.js.frames = [ev({ seq: 1, rkey: 'b' })];
+		let calls = 0;
+		s.ai.run = async () => {
+			calls++;
+			throw new Error('429 Too Many Requests');
+		};
+		const r = await s.run();
+		expect(r.ai).toMatchObject({ clef_gateway_cap: 1 });
+		expect(r.spoilers).toBeUndefined();
+		expect(calls).toBe(1);
+	});
+
+	it('keeps a full live month free in the shared window', async () => {
+		const s = setup();
+		await seedPublished(s, 'a', SPOILER_TEXT);
+		s.fake.sqlite.exec(`INSERT INTO ai_day (day, charged_pico) VALUES ('2026-12-17', ${10e12 - 1000})`);
+		expect((await s.run()).spoilers).toMatchObject({ budget: 1 });
+		expect(s.ai.calls).toHaveLength(0);
 	});
 
 	it('never classifies a changed, deleted or hidden source', async () => {
@@ -135,7 +167,7 @@ describe('retro classification (odd-minute job)', () => {
 		s.net.posts.set(a.uri, { cid: 'bafyreiedited', did: AUTHOR, text: SPOILER_TEXT });
 		s.net.posts.delete(b.uri);
 		s.net.posts.set(c.uri, { cid: c.cid, did: AUTHOR, text: SPOILER_TEXT, labels: [{ val: '!hide' }] });
-		await s.odd();
+		await s.run();
 		expect(s.ai.calls.length).toBe(0);
 		for (const x of [a, b, c]) expect(row(s.fake, x.uri)).toMatchObject({ spoilers: null, spoiler_note: 'source_changed' });
 	});
@@ -145,7 +177,7 @@ describe('retro classification (odd-minute job)', () => {
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
 		const down = (async (input: RequestInfo | URL, init?: RequestInit) =>
 			String(input).includes('app.bsky.feed.getPosts') ? new Response('', { status: 503 }) : s.fetch(input, init)) as typeof fetch;
-		const r = await runBackfillAi(s.env, { ai: s.ai, fetch: down, now: clock(), log: quiet });
+		const r = await runOnce(s.env, { jetstream: s.js, ai: s.ai, fetch: down, now: clock(), log: quiet });
 		expect(r.spoilers).toEqual({});
 		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: null, spoiler_note: null });
 	});
@@ -153,7 +185,7 @@ describe('retro classification (odd-minute job)', () => {
 	it('gives up after three AI failures and keeps holds', async () => {
 		const s = setup({}, new FakeAi({ throwOn: 'spoilers' }));
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
-		for (let i = 0; i < 4; i++) await s.odd();
+		for (let i = 0; i < 4; i++) await s.run();
 		expect(s.ai.calls.length).toBe(3);
 		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: null, spoiler_note: 'ai_failed' });
 	});
@@ -167,29 +199,30 @@ describe('retro classification (odd-minute job)', () => {
 			s.fake.sqlite.exec(`UPDATE posts SET cid = 'bafyreinewversion', status = 'retract' WHERE uri = '${a.uri}'`);
 			return run(...args);
 		};
-		await runBackfillAi(s.env, { ai, fetch: fakeNet().fetch, now: clock(), log: quiet });
+		await runOnce(s.env, { jetstream: s.js, ai, fetch: fakeNet().fetch, now: clock(), log: quiet });
 		expect(row(s.fake, a.uri)).toMatchObject({ spoilers: null, status: 'retract' });
 	});
 
 	it('is off by default', async () => {
-		const s = setup({ SPOILER_RETRO_PER_RUN: undefined, BACKFILL_CANDIDATES_PER_RUN: '0' });
+		const s = setup({ SPOILER_RETRO_PER_RUN: undefined });
 		await seedPublished(s, 'a', SPOILER_TEXT);
-		expect((await s.odd()).status).toBe('off');
+		expect((await s.run()).spoilers).toBeUndefined();
+		expect(s.ai.calls).toHaveLength(0);
 	});
 });
 
-describe('retro PDS updates (even-minute job)', () => {
+describe('spoiler PDS updates', () => {
 	async function classified(env: Record<string, string | undefined> = {}) {
 		const s = setup(env);
 		const a = await seedPublished(s, 'a', SPOILER_TEXT);
 		const b = await seedPublished(s, 'b', 'Watched Paddington 2, simply lovely');
-		await s.odd();
+		await s.run();
 		return { s, a, b };
 	}
 
 	it('adds containsSpoilers: true with a swap, preserving every field; false stays absent', async () => {
 		const { s, a, b } = await classified();
-		await s.even();
+		await s.run();
 		expect(s.net.pdsRecords.get(a.key)).toEqual({ ...a.record, containsSpoilers: true });
 		expect(s.net.pdsRecords.get(b.key)).toEqual(b.record);
 		expect(s.net.putCalls.length).toBe(1);
@@ -197,7 +230,7 @@ describe('retro PDS updates (even-minute job)', () => {
 		expect(row(s.fake, a.uri)).toMatchObject({ spoiler_remote: 1, spoiler_note: null });
 		expect(row(s.fake, b.uri)).toMatchObject({ spoilers: 0, spoiler_remote: null });
 		// Idempotent: nothing more to do.
-		await s.even(clock(T0 + 120_000));
+		await s.run(clock(T0 + 120_000));
 		expect(s.net.putCalls.length).toBe(1);
 		// Charged 2 update points.
 		expect(s.fake.query<{ p: number }>('SELECT sum(points) AS p FROM write_points')[0].p).toBe(2);
@@ -206,11 +239,11 @@ describe('retro PDS updates (even-minute job)', () => {
 	it('never overwrites a changed or foreign record and never recreates a deleted one', async () => {
 		const { s, a, b } = await classified();
 		const c = await seedPublished(s, 'c', SPOILER_TEXT);
-		await s.odd();
+		s.fake.sqlite.prepare('UPDATE posts SET spoilers = 1 WHERE uri = ?').run(c.uri);
 		s.net.pdsRecords.set(a.key, { ...a.record, tmdbId: 1 });
 		s.net.pdsRecords.set(c.key, { $type: 'something.else' });
 		s.net.pdsRecords.delete(b.key);
-		await s.even();
+		await s.run();
 		expect(s.net.putCalls.length).toBe(0);
 		expect(s.net.pdsRecords.get(a.key)).toEqual({ ...a.record, tmdbId: 1 });
 		expect(s.net.pdsRecords.get(c.key)).toEqual({ $type: 'something.else' });
@@ -230,12 +263,12 @@ describe('retro PDS updates (even-minute job)', () => {
 			}
 			return orig(...items);
 		};
-		await s.even();
+		await s.run();
 		expect(s.net.pdsRecords.get(a.key)).toEqual({ ...a.record, sentiment: 10 });
 		expect(row(s.fake, a.uri)).toMatchObject({ spoiler_remote: null, spoiler_note: null });
 		// Next run sees the changed record (sentiment differs is still ours by subject/author/tmdb),
 		// so it updates on top of the current version without losing the new field.
-		await s.even(clock(T0 + 120_000));
+		await s.run(clock(T0 + 120_000));
 		expect(s.net.pdsRecords.get(a.key)).toEqual({ ...a.record, sentiment: 10, containsSpoilers: true });
 	});
 
@@ -244,7 +277,7 @@ describe('retro PDS updates (even-minute job)', () => {
 		s.net.putFails = 0;
 		// Apply the write but lose the response.
 		s.net.pdsRecords.set(a.key, { ...a.record, containsSpoilers: true });
-		await s.even();
+		await s.run();
 		expect(s.net.putCalls.length).toBe(0);
 		expect(row(s.fake, a.uri)).toMatchObject({ spoiler_remote: 1, spoiler_note: null });
 	});
@@ -252,26 +285,26 @@ describe('retro PDS updates (even-minute job)', () => {
 	it('rows queued for retraction are retracted, never updated', async () => {
 		const { s, a } = await classified();
 		s.fake.sqlite.exec(`UPDATE posts SET status = 'retract' WHERE uri = '${a.uri}'`);
-		await s.even();
+		await s.run();
 		expect(s.net.putCalls.length).toBe(0);
 		expect(s.net.pdsRecords.has(a.key)).toBe(false);
 	});
 
-	it('respects backfill write points and the 429 backoff', async () => {
+	it('respects spoiler write points and the 429 backoff', async () => {
 		const { s } = await classified();
 		s.fake.sqlite.exec(`INSERT INTO write_points (minute, points) VALUES (${Math.floor(T0 / 60_000)}, 4199)`);
-		const r = await s.even();
+		const r = await s.run();
 		expect(r.stopped).toBe('write_points_spoilers');
 		expect(s.net.putCalls.length).toBe(0);
 		s.fake.sqlite.exec(`INSERT INTO meta (key, value) VALUES ('pds_backoff_until', '${T0 + 3600_000}')`);
 		s.fake.sqlite.exec('DELETE FROM write_points');
-		await s.even(clock(T0 + 120_000));
+		await s.run(clock(T0 + 120_000));
 		expect(s.net.putCalls.length).toBe(0);
 	});
 
 	it('is off by default', async () => {
 		const { s } = await classified({ SPOILER_UPDATES_PER_RUN: undefined });
-		await s.even();
+		await s.run();
 		expect(s.net.putCalls.length).toBe(0);
 	});
 });

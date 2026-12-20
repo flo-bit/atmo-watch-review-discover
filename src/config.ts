@@ -2,8 +2,8 @@ import type { OptOutSources } from './optout';
 
 /**
  * AI budgets in gross micro-USD (published token rates, no free allowance assumed).
- * Live: monthly, paced by day. Target $5 while the backfill runs, up to $8 afterwards.
- * Backfill: one-time pool across all runs, independent of live.
+ * Live: monthly, paced by day. Only the optional spoiler fallback can draw from
+ * the remaining one-time backfill pool.
  * Window: all pools together over a rolling 31 days, kept within the gateway's $15
  * sliding 30-day spend rule. Backfill may only use what is left after the live limit.
  */
@@ -41,10 +41,7 @@ export interface Env {
 	CANDIDATES_PER_RUN?: string;
 	BACKFILL_LIMIT_MICRO_USD?: string;
 	AI_WINDOW_LIMIT_MICRO_USD?: string;
-	BACKFILL_CANDIDATES_PER_RUN?: string;
-	BACKFILL_PUBLISH_PER_RUN?: string;
 	AI_CONCURRENCY?: string;
-	BACKFILL_MAX_WRITE_BACKLOG?: string;
 	PDS_WRITE_POINTS_HOUR?: string;
 	PDS_WRITE_POINTS_DAY?: string;
 	PUBLISH_PER_RUN?: string;
@@ -80,17 +77,13 @@ export interface Config {
 	maxEventsPerRun: number;
 	maxPending: number;
 	candidatesPerRun: number;
-	backfillCandidatesPerRun: number;
-	backfillPublishPerRun: number;
 	/** Concurrent AI calls in one wave (Workers allow 6 connections waiting for headers). */
 	aiConcurrency: number;
-	/** Backfill AI pauses while this many backfill mentions wait to be published. */
-	backfillMaxWriteBacklog: number;
 	/** Conservative copies of the PDS write limits (5,000 per hour, 35,000 per day). */
 	writePoints: { hour: number; day: number };
-	/** Mentions created per main run, live first (one applyWrites call, at most 200). */
+	/** One AppView check and one applyWrites call per run, at most 25 posts. */
 	publishPerRun: number;
-	/** Already-decided rows classified for spoilers per odd-minute job. 0 = off. */
+	/** Already-decided rows classified for missing spoilers per run. 0 = off. */
 	spoilerRetroPerRun: number;
 	/** Published records updated with containsSpoilers: true per main run. 0 = off. */
 	spoilerUpdatesPerRun: number;
@@ -129,13 +122,11 @@ export function parseConfig(env: Env): Config {
 	const maxEventsPerRun = int(env.MAX_EVENTS_PER_RUN, 60_000, 100, 200_000);
 	const maxPending = int(env.MAX_PENDING, 2000, 10, 20_000);
 	const candidatesPerRun = int(env.CANDIDATES_PER_RUN, 20, 1, 200);
-	const backfillCandidatesPerRun = int(env.BACKFILL_CANDIDATES_PER_RUN, 10, 0, 400);
-	const backfillPublishPerRun = int(env.BACKFILL_PUBLISH_PER_RUN, 10, 0, 200);
 	const aiConcurrency = int(env.AI_CONCURRENCY, 6, 1, 8);
-	const backfillMaxWriteBacklog = int(env.BACKFILL_MAX_WRITE_BACKLOG, 500, 0, 20_000);
 	const pointsHour = int(env.PDS_WRITE_POINTS_HOUR, 4800, 700, 5000);
 	const pointsDay = int(env.PDS_WRITE_POINTS_DAY, 34500, 3600, 35000);
-	const publishPerRun = int(env.PUBLISH_PER_RUN, 25, 1, 200);
+	// Accept old configs, but never exceed the original live cap or one getPosts call.
+	const publishPerRun = Math.min(25, int(env.PUBLISH_PER_RUN, 25, 1, 200));
 	const spoilerRetroPerRun = int(env.SPOILER_RETRO_PER_RUN, 0, 0, 400);
 	const spoilerUpdatesPerRun = int(env.SPOILER_UPDATES_PER_RUN, 0, 0, 100);
 	for (const [name, v] of [
@@ -143,10 +134,7 @@ export function parseConfig(env: Env): Config {
 		['MAX_EVENTS_PER_RUN', maxEventsPerRun],
 		['MAX_PENDING', maxPending],
 		['CANDIDATES_PER_RUN', candidatesPerRun],
-		['BACKFILL_CANDIDATES_PER_RUN', backfillCandidatesPerRun],
-		['BACKFILL_PUBLISH_PER_RUN', backfillPublishPerRun],
 		['AI_CONCURRENCY', aiConcurrency],
-		['BACKFILL_MAX_WRITE_BACKLOG', backfillMaxWriteBacklog],
 		['PDS_WRITE_POINTS_HOUR', pointsHour],
 		['PDS_WRITE_POINTS_DAY', pointsDay],
 		['PUBLISH_PER_RUN', publishPerRun],
@@ -229,10 +217,7 @@ export function parseConfig(env: Env): Config {
 		maxEventsPerRun,
 		maxPending,
 		candidatesPerRun,
-		backfillCandidatesPerRun,
-		backfillPublishPerRun,
 		aiConcurrency,
-		backfillMaxWriteBacklog,
 		writePoints: { hour: pointsHour, day: pointsDay },
 		publishPerRun,
 		spoilerRetroPerRun,

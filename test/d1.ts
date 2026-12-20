@@ -42,8 +42,6 @@ export class FakeD1 {
 	readonly sqlite = new DatabaseSync(':memory:');
 	/** Test hook: throw from here to simulate a D1 failure. */
 	beforeStatement?: (sql: string) => void;
-	/** Set by tests that count round trips. */
-	inBatch = false;
 
 	prepare(sql: string): Stmt {
 		return new Stmt(this, sql);

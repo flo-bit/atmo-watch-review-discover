@@ -1,11 +1,12 @@
 import type { Env } from './config';
-import { BACKFILL_AI_CRON, runBackfillAi, runOnce } from './run';
+import { runOnce } from './run';
 
 export default {
 	async scheduled(controller, env, ctx) {
-		const job = controller.cron === BACKFILL_AI_CRON ? runBackfillAi(env) : runOnce(env);
+		// Ignore the retired trigger while cron changes propagate.
+		if (controller.cron === '1-59/2 * * * *') return;
 		ctx.waitUntil(
-			job.catch((e) => {
+			runOnce(env).catch((e) => {
 				console.error(JSON.stringify({ event: 'run_failed', cron: controller.cron, error: String(e).slice(0, 500) }));
 			})
 		);
