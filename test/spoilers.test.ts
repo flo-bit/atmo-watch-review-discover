@@ -164,7 +164,7 @@ describe('fallback classification', () => {
 		}
 		const work: string[] = [];
 		s.fake.beforeStatement = (sql) => {
-			if (/posts_missing_spoilers|INSERT INTO (ai_attempt|budget_month|ai_day)/.test(sql)) work.push(sql);
+			if (/posts_missing_spoilers|INSERT INTO (in_flight|budget_month|ai_day)/.test(sql)) work.push(sql);
 		};
 		for (const now of [T0, T0 + 120_000]) {
 			expect((await s.run(clock(now))).spoilers).toEqual({ budget_skipped: 1 });
@@ -192,7 +192,7 @@ describe('fallback classification', () => {
 		};
 		expect((await s.run()).spoilers).toEqual({ budget: 1 });
 		expect(s.ai.calls).toHaveLength(0);
-		expect(s.fake.query('SELECT id FROM ai_attempt')).toHaveLength(0);
+		expect(s.fake.query('SELECT id FROM in_flight')).toHaveLength(0);
 		expect(row(s.fake, a.uri).spoilers).toBeNull();
 	});
 
@@ -205,7 +205,7 @@ describe('fallback classification', () => {
 		expect(r.ai).toEqual({ clef_budget: 1 });
 		expect(r.spoilers).toEqual({ yes: 1 });
 		expect(s.ai.calls).toHaveLength(1);
-		expect(s.fake.query('SELECT month FROM ai_attempt')).toEqual([{ month: BACKFILL_BUCKET }]);
+		expect(s.fake.query('SELECT month FROM budget_month WHERE attempts > 0')).toEqual([{ month: BACKFILL_BUCKET }]);
 	});
 
 	it('never classifies a changed, deleted or hidden source', async () => {

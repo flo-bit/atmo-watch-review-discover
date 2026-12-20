@@ -29,7 +29,7 @@ describe('waves', () => {
 		const ai = {
 			run: async () => {
 				if (peak === 0) {
-					expect(fake.query("SELECT id FROM ai_attempt WHERE status = 'reserved'")).toHaveLength(50);
+					expect(fake.query('SELECT json_array_length(holds) AS n FROM in_flight WHERE settled = 0')).toEqual([{ n: 50 }]);
 					expect((await budgetStatus(d1, END))?.attempts).toBe(50);
 				}
 				active++;
@@ -44,7 +44,7 @@ describe('waves', () => {
 		const r = await runWave(d1, ai, cfg, 'tok', tasks, END, 'live', 6);
 		expect(peak).toBe(6);
 		expect(r.results.every((x) => x.ok)).toBe(true);
-		expect(changes() - before).toBe(2 + 3 * 50 + 50 + 2); // init, reserve, audit, ledgers
+		expect(changes() - before).toBe(8); // init + reserve + settle, independent of wave size
 		expect((await budgetStatus(d1, END))!.reserved_pico).toBe(50 * 300 * 38_000);
 		expect(await windowChargedPico(d1, END)).toBe(50 * 300 * 38_000);
 	});
@@ -59,9 +59,9 @@ describe('waves', () => {
 		const r = await runWave(d1, ai, { ...cfg, releaseUnused: false }, 'tok', tasks, END, 'live', 6);
 		expect(calls).toBe(1);
 		expect(r.stop).toBe('gateway_cap');
-		const holds = fake.query<{ hold_pico: number }>("SELECT hold_pico FROM ai_attempt WHERE status = 'failed'");
+		const holds = fake.query<{ hold_pico: number }>("SELECT json_extract(holds, '$[0]') AS hold_pico FROM in_flight");
 		expect(holds).toHaveLength(1);
-		expect(fake.query("SELECT id FROM ai_attempt WHERE status = 'settled' AND actual_pico = 0")).toHaveLength(49);
+		expect(fake.query('SELECT failures, unlaunched FROM budget_month')).toEqual([{ failures: 1, unlaunched: 49 }]);
 		expect(await budgetStatus(d1, END)).toMatchObject({ reserved_pico: holds[0].hold_pico, attempts: 1 });
 		expect(await windowChargedPico(d1, END)).toBe(holds[0].hold_pico);
 	});
@@ -84,7 +84,7 @@ describe('waves', () => {
 		const r = await runWave(d1, ai, cfg, 'tok', tasks.slice(0, 5), END, 'live', 6);
 		expect(r.stop).toBe('db_error');
 		expect(r.results.some((x) => x.ok)).toBe(false);
-		const held = fake.query<{ n: number }>("SELECT sum(hold_pico) AS n FROM ai_attempt WHERE status = 'reserved'")[0].n;
+		const held = fake.query<{ n: number }>("SELECT sum(value) AS n FROM in_flight, json_each(holds) WHERE settled = 0")[0].n;
 		expect((await budgetStatus(d1, END))!.reserved_pico).toBe(held);
 		expect(await windowChargedPico(d1, END)).toBe(held);
 	});

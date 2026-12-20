@@ -50,14 +50,14 @@ export interface OptOuts {
 	deny: Set<string>;
 	/** deny plus unknown: excluded from all AI, publishing and record updates. */
 	skip: Set<string>;
-	denyJson: string;
-	skipJson: string;
+	validUntil: number;
 	stats: { deny: number; unknown: number; blocks: number; prefDeny: number; snapshotAgeMin: number; refreshed: boolean };
 }
 
 export type OptOutLoad = { ok: true; sets: OptOuts } | { ok: false; reason: string };
 
 interface Cache {
+	scope: string;
 	at: number;
 	cursor: string;
 	timeUs: number;
@@ -330,8 +330,7 @@ function build(c: Cache, nowMs: number, refreshed: boolean): OptOuts {
 	return {
 		deny,
 		skip,
-		denyJson: JSON.stringify([...deny]),
-		skipJson: JSON.stringify([...skip]),
+		validUntil: Math.min(c.at + REFRESH_MS, c.timeUs / 1000 + MAX_SNAPSHOT_AGE_MS),
 		stats: {
 			deny: deny.size,
 			unknown: skip.size - deny.size,
@@ -344,20 +343,26 @@ function build(c: Cache, nowMs: number, refreshed: boolean): OptOuts {
 }
 
 function stale(timeUs: number, nowMs: number): boolean {
-	return nowMs - timeUs / 1000 > MAX_SNAPSHOT_AGE_MS;
+	return !Number.isSafeInteger(timeUs) || nowMs - timeUs / 1000 >= MAX_SNAPSHOT_AGE_MS;
 }
 
 /**
  * Current opt-out sets, from the D1 cache when it is fresh, otherwise reloaded from the
  * sources. Never returns partial sets.
  */
-export async function loadOptOuts(db: D1Database, src: OptOutSources, fetcher: typeof fetch, nowMs: number): Promise<OptOutLoad> {
+export async function loadOptOuts(
+	db: D1Database, src: OptOutSources, fetcher: typeof fetch, nowMs: number,
+	save?: (stmt: D1PreparedStatement, sets: OptOuts) => Promise<void>
+): Promise<OptOutLoad> {
+	const scope = JSON.stringify(src);
 	let cache: Cache | null = null;
 	try {
 		const row = await db.prepare('SELECT value FROM meta WHERE key = ?1').bind(CACHE_KEY).first<{ value: string }>();
 		const c = row ? (JSON.parse(row.value) as Cache) : null;
-		const lists = c && [c.prefDeny, c.prefUnknown, c.prefKnown, c.blocks, c.relayMissing].every(Array.isArray);
-		cache = c && lists && typeof c.at === 'number' && typeof c.timeUs === 'number' && typeof c.cursor === 'string' ? c : null;
+		const lists = c && [c.prefDeny, c.prefUnknown, c.prefKnown, c.blocks, c.relayMissing].every((list) =>
+			Array.isArray(list) && list.length <= MAX_DIDS && list.every((d) => typeof d === 'string' && DID_RE.test(d))
+		);
+		cache = c && c.scope === scope && lists && Number.isSafeInteger(c.at) && Number.isSafeInteger(c.timeUs) && typeof c.cursor === 'string' ? c : null;
 	} catch {
 		cache = null;
 	}
@@ -371,14 +376,15 @@ export async function loadOptOuts(db: D1Database, src: OptOutSources, fetcher: t
 		outer(input, { ...init, signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline })) as typeof fetch;
 	try {
 		const head = await alluviumHead(src, fetcher);
-		if (stale(head.timeUs, nowMs)) throw new LoadError('alluvium snapshot is stale');
+		if (stale(head.timeUs, nowMs) || (cache && head.timeUs < cache.timeUs)) throw new LoadError('alluvium snapshot is stale or regressed');
 		const entities = new Set(src.entities);
 		let pref: Pick<Cache, 'cursor' | 'timeUs' | 'prefDeny' | 'prefUnknown' | 'prefKnown'>;
 		if (cache && cache.cursor === head.cursor) {
+			if (stale(cache.timeUs, nowMs)) throw new LoadError('cached snapshot is stale');
 			pref = cache;
 		} else {
 			const snap = await alluviumPreferences(src, fetcher);
-			if (stale(snap.timeUs, nowMs)) throw new LoadError('alluvium snapshot is stale');
+			if (stale(snap.timeUs, nowMs) || snap.timeUs < head.timeUs) throw new LoadError('alluvium snapshot is stale or regressed');
 			const prefDeny: string[] = [];
 			const prefUnknown: string[] = [];
 			for (const [d, records] of snap.byDid) {
@@ -391,6 +397,7 @@ export async function loadOptOuts(db: D1Database, src: OptOutSources, fetcher: t
 		const [blocked, relay] = await Promise.all([blockers(src, fetcher), relayPreferenceDids(src, fetcher)]);
 		const known = new Set(pref.prefKnown);
 		const next: Cache = {
+			scope,
 			at: nowMs,
 			cursor: pref.cursor,
 			timeUs: pref.timeUs,
@@ -402,19 +409,15 @@ export async function loadOptOuts(db: D1Database, src: OptOutSources, fetcher: t
 		};
 		const json = JSON.stringify(next);
 		if (json.length > MAX_CACHE_BYTES) throw new LoadError('opt-out sets exceed the cache size limit');
-		await db
-			.prepare('INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
-			.bind(CACHE_KEY, json)
-			.run();
-		return { ok: true, sets: build(next, nowMs, true) };
+		const sets = build(next, nowMs, true);
+		const stmt = db.prepare('INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+			.bind(CACHE_KEY, json);
+		if (save) await save(stmt, sets);
+		else await stmt.run();
+		return { ok: true, sets };
 	} catch (e) {
 		return { ok: false, reason: e instanceof LoadError ? e.message : `error: ${String(e).slice(0, 200)}` };
 	}
-}
-
-/** SQL fragment excluding rows of skipped authors; bind `skipJson` at `?n`. */
-export function notSkipped(n: number): string {
-	return ` AND did NOT IN (SELECT value FROM json_each(?${n}))`;
 }
 
 /**

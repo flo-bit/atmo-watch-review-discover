@@ -3,7 +3,7 @@ import { budgetStatus } from '../src/budget';
 import { acquireLease, getCheckpoint } from '../src/db';
 import { runOnce } from '../src/run';
 import { mentionRkey, postUri } from '../src/util';
-import { createDb } from './d1';
+import { createDb, tracked as postRows } from './d1';
 import { AUTHOR, FakeAi, FakeJetstream, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet } from './helpers';
 
 const URI = (rkey: string) => postUri(AUTHOR, rkey);
@@ -18,12 +18,6 @@ function setup(frames: string[], opts: { ai?: FakeAi; env?: Record<string, strin
 	const run = (o: { now?: () => number; token?: string } = {}) =>
 		runOnce(env, { jetstream: js, ai, fetch, now: o.now ?? clock(), log: quiet, token: o.token });
 	return { d1, fake, js, ai, net, env, run };
-}
-
-function postRows(fake: ReturnType<typeof createDb>['fake']) {
-	return fake.query<{ uri: string; status: string; cid: string; text: string | null; reason: string | null }>(
-		'SELECT uri, status, cid, text, reason FROM posts ORDER BY uri'
-	);
 }
 
 describe('ingest and checkpoint', () => {
@@ -201,8 +195,8 @@ describe('pipeline', () => {
 	it('abstains when the title is not grounded or matching is ambiguous', async () => {
 		const ai = new FakeAi({ title: 'Inception' });
 		const { fake, run } = setup([ev({ seq: 1, rkey: 'a' })], { ai });
-		await run();
-		expect(postRows(fake)[0]).toMatchObject({ status: 'rejected', reason: 'no_title' });
+		expect((await run()).ai?.no_title).toBe(1);
+		expect(postRows(fake)[0].status).toBe('rejected');
 
 		const amb = setup([ev({ seq: 1, rkey: 'b', text: 'Watched Dune and loved this film' })], {
 			ai: new FakeAi({ title: 'Dune' }),
@@ -213,8 +207,8 @@ describe('pipeline', () => {
 				]
 			}
 		});
-		await amb.run();
-		expect(postRows(amb.fake)[0]).toMatchObject({ status: 'rejected', reason: 'tmdb_ambiguous' });
+		expect((await amb.run()).ai?.tmdb_ambiguous).toBe(1);
+		expect(postRows(amb.fake)[0].status).toBe('rejected');
 	});
 
 	it('uses an explicitly written year', async () => {
@@ -243,16 +237,16 @@ describe('pipeline', () => {
 				]
 			}
 		});
-		await s.run();
-		expect(postRows(s.fake)[0]).toMatchObject({ status: 'rejected', reason: 'tmdb_ambiguous' });
+		expect((await s.run()).ai?.tmdb_ambiguous).toBe(1);
+		expect(postRows(s.fake)[0].status).toBe('rejected');
 	});
 
 	it('abstains when the text names conflicting years next to the title', async () => {
 		const s = setup([ev({ seq: 1, rkey: 'a', text: 'Watched Dune (1984) after Dune (2021), loved this film' })], {
 			ai: new FakeAi({ title: 'Dune' })
 		});
-		await s.run();
-		expect(postRows(s.fake)[0]).toMatchObject({ status: 'rejected', reason: 'year_conflict' });
+		expect((await s.run()).ai?.year_conflict).toBe(1);
+		expect(postRows(s.fake)[0].status).toBe('rejected');
 	});
 
 	it('abstains when the generated title carries a different year than the text', async () => {

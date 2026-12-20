@@ -5,7 +5,7 @@ import { MAX_QUEUE_BYTES, wsToStream } from '../src/jetstream';
 import { listMentionRkeys, login } from '../src/publisher';
 import { runOnce } from '../src/run';
 import { mentionRkey, postUri } from '../src/util';
-import { createDb } from './d1';
+import { createDb, tracked as rows } from './d1';
 import { AUTHOR, FakeAi, FakeJetstream, PDS, PUBLISHER, T0, baseEnv, cid, clock, ev, fakeNet, runClef, reserve, settle } from './helpers';
 
 const URI = (rkey: string) => postUri(AUTHOR, rkey);
@@ -21,9 +21,6 @@ function setup(frames: string[], opts: { ai?: FakeAi; env?: Record<string, strin
 	const run = (o: { now?: () => number } = {}) => runOnce(env, { jetstream: js, ai, fetch, now: o.now ?? clock(), log: quiet });
 	return { d1, fake, js, ai, net, env, run };
 }
-
-const rows = (fake: ReturnType<typeof createDb>['fake']) =>
-	fake.query<{ uri: string; status: string; cid: string }>('SELECT uri, status, cid FROM posts ORDER BY uri');
 
 async function publishedSetup(extraEnv: Record<string, string | undefined> = {}) {
 	const c = cid();
@@ -42,7 +39,7 @@ describe('AI settlement', () => {
 		return db;
 	}
 	const attempt = (fake: ReturnType<typeof createDb>['fake']) =>
-		fake.query<{ status: string; hold_pico: number }>('SELECT status, hold_pico FROM ai_attempt')[0];
+		fake.query<{ failures: number; hold_pico: number }>('SELECT failures, gross_holds AS hold_pico FROM budget_month')[0];
 
 	it.each([
 		['zero tokens', { input_tokens: 0 }],
@@ -53,7 +50,7 @@ describe('AI settlement', () => {
 		const { d1, fake } = await leased();
 		const res = await runClef(d1, new FakeAi({ usage }), cfg, 'tok', 'state', END);
 		expect(res.ok).toBe(false);
-		expect(attempt(fake).status).toBe('failed');
+		expect(attempt(fake).failures).toBe(1);
 		expect((await budgetStatus(d1, END))?.reserved_pico).toBe(attempt(fake).hold_pico);
 	});
 
@@ -67,7 +64,7 @@ describe('AI settlement', () => {
 	it('fails closed when settlement cannot be written', async () => {
 		const { d1, fake } = await leased();
 		fake.beforeStatement = (sql) => {
-			if (sql.includes('UPDATE ai_attempt')) throw new Error('D1 down');
+			if (sql.includes('UPDATE in_flight')) throw new Error('D1 down');
 		};
 		const res = await runClef(d1, new FakeAi(), cfg, 'tok', 'state', END);
 		expect(res).toEqual({ ok: false, reason: 'db_error' });
@@ -92,7 +89,7 @@ describe('AI settlement', () => {
 		const status = await budgetStatus(d1, END);
 		expect(status?.disabled).toBe(0);
 		expect(status!.reserved_pico).toBeLessThan(attempt(fake).hold_pico);
-		expect(attempt(fake).status).toBe('settled');
+		expect(attempt(fake).failures).toBe(0);
 	});
 
 	it('pass count never replaces token usage for settlement', async () => {
@@ -189,7 +186,7 @@ describe('AI over-hold detection with malformed answers', () => {
 		const res = await runClef(d1, ai, cfg, 'tok', 'state', END);
 		expect(res.ok).toBe(false);
 		const status = await budgetStatus(d1, END);
-		const att = fake.query<{ hold_pico: number }>('SELECT hold_pico FROM ai_attempt')[0];
+		const att = fake.query<{ hold_pico: number }>('SELECT gross_holds AS hold_pico FROM budget_month')[0];
 		expect(status?.disabled).toBe(1);
 		expect(status!.reserved_pico).toBeGreaterThanOrEqual(att.hold_pico);
 	});
@@ -201,7 +198,7 @@ describe('AI over-hold detection with malformed answers', () => {
 		await runClef(d1, ai, cfg, 'tok', 'state', END);
 		const status = await budgetStatus(d1, END);
 		expect(status?.disabled).toBe(0);
-		expect(status?.reserved_pico).toBe(fake.query<{ hold_pico: number }>('SELECT hold_pico FROM ai_attempt')[0].hold_pico);
+		expect(status?.reserved_pico).toBe(fake.query<{ hold_pico: number }>('SELECT gross_holds AS hold_pico FROM budget_month')[0].hold_pico);
 	});
 });
 

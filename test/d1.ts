@@ -66,6 +66,14 @@ export class FakeD1 {
 	}
 }
 
+/** Logical queue view for pipeline assertions. Seen pages store keys and expiry only. */
+export function tracked(fake: FakeD1) {
+	return fake.query<{ uri: string; cid: string; status: string; text: string | null; reason: string | null }>(`
+		SELECT uri, cid, status, text, reason FROM posts UNION ALL
+		SELECT value->>'uri', value->>'cid', CASE kind WHEN 'seen' THEN 'rejected' ELSE 'pending' END, value->>'text', NULL
+		FROM live_pages, json_each(items) ORDER BY uri`);
+}
+
 export function createDb(): { d1: D1Database; fake: FakeD1 } {
 	const fake = new FakeD1();
 	const dir = join(import.meta.dirname, '..', 'migrations');

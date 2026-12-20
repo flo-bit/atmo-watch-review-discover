@@ -1,17 +1,15 @@
-import type { NewCandidate } from './jetstream';
-
 /** Statement that aborts the whole batch unless the lease is still held by `token`. */
 export function fence(db: D1Database, token: string, nowMs: number): D1PreparedStatement {
 	return db
 		.prepare(
-			`INSERT INTO fence (ok) SELECT CASE WHEN EXISTS
-				(SELECT 1 FROM lease WHERE id = 1 AND token = ?1 AND expires_at > ?2) THEN 1 ELSE 0 END`
+			`INSERT INTO fence (ok) SELECT 0 WHERE NOT EXISTS
+				(SELECT 1 FROM lease WHERE id = 1 AND token = ?1 AND expires_at > ?2)`
 		)
 		.bind(token, nowMs);
 }
 
-export function clearFence(db: D1Database): D1PreparedStatement {
-	return db.prepare('DELETE FROM fence');
+export function requireOne(db: D1Database): D1PreparedStatement {
+	return db.prepare('INSERT INTO fence (ok) SELECT 0 WHERE changes() != 1');
 }
 
 export async function acquireLease(db: D1Database, token: string, nowMs: number, ttlMs: number): Promise<boolean> {
@@ -57,15 +55,15 @@ export function addMetaCount(db: D1Database, key: string, n: number): D1Prepared
 }
 
 /** URIs among `uris` that have a row. Chunked to stay under D1's bound-parameter limit. */
-export async function existingUris(db: D1Database, uris: string[]): Promise<Set<string>> {
-	const found = new Set<string>();
+export async function existingUris(db: D1Database, uris: string[]): Promise<Map<string, string>> {
+	const found = new Map<string, string>();
 	for (let i = 0; i < uris.length; i += 90) {
 		const chunk = uris.slice(i, i + 90);
 		const res = await db
-			.prepare(`SELECT uri FROM posts WHERE uri IN (${chunk.map((_, j) => `?${j + 1}`).join(',')})`)
+			.prepare(`SELECT uri, cid FROM posts WHERE uri IN (${chunk.map((_, j) => `?${j + 1}`).join(',')})`)
 			.bind(...chunk)
-			.all<{ uri: string }>();
-		for (const r of res.results) found.add(r.uri);
+			.all<{ uri: string; cid: string }>();
+		for (const r of res.results) found.set(r.uri, r.cid);
 	}
 	return found;
 }
@@ -108,17 +106,6 @@ export async function pendingCount(db: D1Database): Promise<number> {
 	return row?.n ?? 0;
 }
 
-/** Store a new candidate, idempotent on URI. The caller bounds how many. */
-export function insertCandidate(db: D1Database, c: NewCandidate, nowMs: number): D1PreparedStatement {
-	return db
-		.prepare(
-			`INSERT INTO posts (uri, did, rkey, cid, status, text, link_title, subject_created_at, event_ms, updated_at)
-			 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)
-			 ON CONFLICT (uri) DO NOTHING`
-		)
-		.bind(c.uri, c.did, c.rkey, c.cid, c.text, c.linkTitle, c.subjectCreatedAt, c.eventMs, nowMs);
-}
-
 export interface PostRow {
 	uri: string;
 	did: string;
@@ -131,6 +118,7 @@ export interface PostRow {
 	subject_created_at: string;
 	event_ms: number;
 	attempts: number;
+	next_at: number;
 	sentiment: number | null;
 	title: string | null;
 	year: number | null;

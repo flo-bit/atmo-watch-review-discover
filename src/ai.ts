@@ -1,4 +1,4 @@
-import { BACKFILL_BUCKET, MODELS, type ModelKey, type Pool, type Settlement, actualPico, budgetStatus, reserveMany, settleMany, windowChargedPico, worstCasePico } from './budget';
+import { BACKFILL_BUCKET, MODELS, type ModelKey, type Pool, type Settlement, type WorkKey, actualPico, budgetStatus, reserveMany, settleMany, windowChargedPico, worstCasePico } from './budget';
 import type { AiConfig } from './config';
 import { normalizeText, utf8Bytes } from './util';
 
@@ -91,7 +91,7 @@ export type WaveResult =
 	| { ok: false; reason: 'budget' | 'db_error' | 'error' | 'invalid_response' | 'gateway_cap' | 'not_launched' };
 
 /**
- * Run one wave of AI calls with bounded concurrency and two D1 batches in total:
+ * Run one wave of AI calls with bounded concurrency:
  * reserve all holds, run calls (at most `concurrency` at once), then settle or fail all.
  *
  * - A budget denial skips that task and stops later waves in this pool. Other
@@ -110,16 +110,20 @@ export async function runWave(
 	tasks: WaveTask[],
 	nowMs: number,
 	pool: Pool,
-	concurrency: number
-): Promise<{ results: WaveResult[]; stop: 'gateway_cap' | 'db_error' | 'budget' | null }> {
+	concurrency: number,
+	work?: WorkKey[],
+	canLaunch: () => boolean = () => true
+): Promise<{ results: WaveResult[]; journaled?: string; stop: 'gateway_cap' | 'db_error' | 'budget' | null }> {
 	const inputs = tasks.map((t) => (t.model === 'clefFlash' ? clefInput(t.state) : t.model === 'spoilers' ? spoilerInput(t.state) : clairicInput(t.state)));
 	/** Billing model for each task. */
 	const billed = (i: number): ModelKey => (tasks[i].model === 'clefFlash' ? 'clefFlash' : 'clairicFlash');
 	const holds = await reserveMany(
 		db,
 		{ leaseToken, nowMs, ...limits(cfg, pool) },
-		tasks.map((_, i) => ({ model: billed(i), holdPico: worstCasePico(billed(i), utf8Bytes(JSON.stringify(inputs[i]))) }))
+		tasks.map((_, i) => ({ model: billed(i), holdPico: worstCasePico(billed(i), utf8Bytes(JSON.stringify(inputs[i]))) })),
+		work
 	);
+	const journaled = holds.find((h) => h.ok)?.id;
 	const results: WaveResult[] = holds.map((h) => ({ ok: false, reason: h.ok ? 'not_launched' : h.reason }));
 	let stop: 'gateway_cap' | 'db_error' | 'budget' | null = holds.some((h) => !h.ok && h.reason === 'db_error')
 		? 'db_error'
@@ -147,6 +151,10 @@ export async function runWave(
 		return h.ok && typeof t === 'number' && Number.isSafeInteger(t) && actualPico(billed(i), t) > h.holdPico;
 	};
 	const launch = async (i: number) => {
+		if (!canLaunch()) {
+			stop = 'db_error';
+			return;
+		}
 		launched.add(i);
 		try {
 			const out = await callModel(i);
@@ -207,9 +215,9 @@ export async function runWave(
 		// recorded, still attempt to disable the pool before returning.
 		const over = settlements.find(({ cost, hold }) => typeof cost === 'number' && cost > hold.holdPico);
 		if (over) await db.prepare('UPDATE budget_month SET disabled = 1 WHERE month = ?1').bind(over.hold.month).run().catch(() => {});
-		return { results: results.map((r) => (r.ok ? { ok: false, reason: 'db_error' } : r)), stop: 'db_error' };
+		return { journaled, results: results.map((r) => (r.ok ? { ok: false, reason: 'db_error' } : r)), stop: 'db_error' };
 	}
-	return { results, stop };
+	return { results, stop, journaled };
 }
 
 export interface ClefResult {

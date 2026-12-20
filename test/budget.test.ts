@@ -174,13 +174,13 @@ describe('wave accounting', () => {
 		const changes = () => fake.query<{ n: number }>('SELECT total_changes() AS n')[0].n;
 		const before = changes();
 		await settleMany(d1, outcomes, true);
-		expect(changes() - before).toBe(6); // four audit rows, one month, one day
+		expect(changes() - before).toBe(3); // one wave, one month, one day
 		expect(await budgetStatus(d1, END_OF_MONTH)).toMatchObject({ reserved_pico: 450, attempts: 3, overrun_pico: 25, disabled: 1 });
 		expect(await windowChargedPico(d1, END_OF_MONTH)).toBe(450);
-		expect(fake.query('SELECT actual_pico, status FROM ai_attempt ORDER BY id')).toEqual([
-			{ actual_pico: 125, status: 'settled' }, { actual_pico: 25, status: 'settled' },
-			{ actual_pico: null, status: 'failed' }, { actual_pico: 0, status: 'settled' }
+		expect(fake.query('SELECT gross_holds, failures, unlaunched FROM budget_month')).toEqual([
+			{ gross_holds: 1000, failures: 1, unlaunched: 1 }
 		]);
+		await expect(settleMany(d1, outcomes, true)).rejects.toThrow();
 	});
 
 	it('rolls back the entire wave on a duplicate, a mismatched hold or a missing day', async () => {
@@ -193,7 +193,7 @@ describe('wave accounting', () => {
 		fake.sqlite.exec('DELETE FROM ai_day');
 		await expect(settleMany(d1, [first, { hold: b, cost: 10 }], true)).rejects.toThrow();
 		expect(await budgetStatus(d1, END_OF_MONTH)).toMatchObject({ reserved_pico: 300, attempts: 2 });
-		expect(fake.query("SELECT id FROM ai_attempt WHERE status = 'reserved'")).toHaveLength(2);
+		expect(fake.query('SELECT holds FROM in_flight WHERE settled = 0')).toEqual([{ holds: '[100,200]' }]);
 	});
 });
 
@@ -206,9 +206,9 @@ describe('guarded AI calls', () => {
 		const res = await runClef(d1, ai, cfg, 'tok', 'state', END_OF_MONTH);
 		expect(res).toEqual({ ok: false, reason: 'error' });
 		expect(ai.calls.length).toBe(1);
-		const [att] = fake.query<{ status: string; hold_pico: number }>('SELECT status, hold_pico FROM ai_attempt');
-		expect(att.status).toBe('failed');
-		expect((await budgetStatus(d1, END_OF_MONTH))?.reserved_pico).toBe(att.hold_pico);
+		const [att] = fake.query<{ failures: number; gross_holds: number }>('SELECT failures, gross_holds FROM budget_month');
+		expect(att.failures).toBe(1);
+		expect((await budgetStatus(d1, END_OF_MONTH))?.reserved_pico).toBe(att.gross_holds);
 	});
 
 	it('never calls the model when the reservation is denied', async () => {
@@ -234,8 +234,7 @@ describe('guarded AI calls', () => {
 		const ai = { run: async () => ({ answers: {} }) };
 		const res = await runClef(d1, ai, cfg, 'tok', 'state', END_OF_MONTH);
 		expect(res.ok).toBe(false);
-		const [att] = fake.query<{ status: string }>('SELECT status FROM ai_attempt');
-		expect(att.status).toBe('failed');
+		expect(fake.query('SELECT failures FROM budget_month')).toEqual([{ failures: 1 }]);
 	});
 
 	it('stops at the ceiling under a flood of calls', async () => {

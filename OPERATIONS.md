@@ -15,11 +15,11 @@ One cron runs every two minutes (`*/2 * * * *`). Each run takes a single-writer 
    - Burst imports of old posts are dropped here, because freshness compares `createdAt` with the event time, not with the processing time.
    - Rejected creates are never written to D1. A batch keeps at most 3 candidates per account.
    - Updates and deletes always invalidate known rows. A create then delete in one batch nets out.
-   - Candidates, invalidations and the checkpoint commit in one D1 transaction every 15 s or 40,000 events. The transaction is fenced on the lease token. If it fails, nothing commits and the next run replays the batch.
+   - Candidates, invalidations and the checkpoint commit in one fenced D1 transaction every 15 s, 40,000 events or 300 candidates, whichever comes first. New candidates go to compact JSON pages, not individual `posts` rows. If the transaction fails, discard the in-memory copy and resume from the durable checkpoint. Ordinary model rejects retain only URI, CID and expiry on separate pages.
    - The run stops when it reaches events newer than its own start time.
 3. **Opt-outs** (`dry-run`, `live`, and `ingest` with a publisher). Loads the opt-out sets (see "Opt-outs") and, in one D1 transaction, moves every tracked row of an opted-out author out of the queues. If the sets are unavailable, steps 4 to 6 are skipped for this run.
 4. **AI** (`dry-run` and `live` only, at most `AI_MAX_CALLS_PER_RUN` calls). Takes fresh pending posts, newest first, skipping opted-out and unknown authors.
-   - Work runs in waves of up to 50 rows. One D1 batch reserves every hold, at most `AI_CONCURRENCY` calls run at once, and one batch settles them. A separate batch saves the decisions.
+   - Work runs in waves of up to 50 rows, at most `AI_CONCURRENCY` calls at once. Reserve the wave, run it, settle, then commit the dirty pages and decisions and clear the crash journal together. A passed first stage is checkpointed on its page before another wave runs. Matching happens in memory. Only TMDB retries, publish decisions and dry-run decisions move to `posts`. Old pending rows drain in place.
    - Clef Flash answers one `noul` review question (kept at 0.50 or above) and one five-level `score` for sentiment, mapped to an integer from -100 to 100.
    - Survivors go to Clairic Flash for `review` (must be `true`) and `title`, plus an optional `spoilers` answer.
    - Post text and the link preview title are labelled separately as untrusted input. The prompts tell both models to ignore instructions inside posts.
@@ -43,14 +43,14 @@ One cron runs every two minutes (`*/2 * * * *`). Each run takes a single-writer 
    - If a source is deleted or edited while the call is in flight, the row has already moved to `retract`, and the new record is deleted next run.
    - Nothing is ever posted to Bluesky feeds.
 7. **Spoiler updates and retractions.** In live mode, patch eligible records with a verified swap. Run another retraction pass in every active mode.
-8. **Cleanup.** Every run expires live pending rows older than 24 h by event time, live rejected and dry-run tombstones older than 6 h by update time, and attempt logs older than 70 days. These are indexed range deletes even when nothing expires. Historical tombstones do not age out.
+8. **Cleanup.** Each run expires pending work after 24 h by event time and live replay keys after 6 h by decision time. Pages expire as they load. Indexed deletes handle `posts`, old per-call audit logs (70 days), login counts and PDS point buckets. Historical tombstones do not age out.
 9. **Spoiler fallback.** With valid opt-out sets and spare time and calls, fill missing answers. This can lead to a record update on a later run. See [Spoilers](#spoilers).
 
 ### Failure handling
 
 | Situation | Behavior |
 |---|---|
-| Worker timeout or crash mid-run | Uncommitted events are replayed from the last checkpoint. The lease expires after 5 min. |
+| Worker timeout or crash mid-run | Resume at the last committed checkpoint after the 5 min lease expires. `in_flight` keys consume a retry, even if a crash happened before launch. A fenced recovery transaction advances retries and clears the journal together. |
 | Overlapping cron runs | The second run sees the lease and exits. |
 | Stale holder writes after losing the lease | The checkpoint transaction and AI reservations are fenced on the lease token and fail. |
 | Jetstream disconnect | Partial progress up to the last flush is kept. |
@@ -65,7 +65,7 @@ One cron runs every two minutes (`*/2 * * * *`). Each run takes a single-writer 
 | `listRecords` returns 200 with a malformed body | The `retract` run fails and keeps all tracking rows. |
 | `putRecord` or `deleteRecord` returns 2xx with HTML, an empty body or a non-object | Treated as a failure. The row stays `publishing` or `retract` and is retried. A delete accepts an empty JSON object `{}`. |
 | `putRecord` returns a different record URI or a malformed CID | Treated as a failure and retried. The CID's shape is checked, not recomputed. |
-| Pending table full (`MAX_PENDING`) | New candidates are dropped and counted in `meta.dropped_pending_full`. |
+| Pending capacity reached (`MAX_PENDING`, or 12 MiB of serialized pages including replay keys) | As before, drop excess new candidates, never existing work. Count in `meta.dropped_pending_full` and `run.dropped`. A recently freed page may count until the next run. Edits and deletes still apply. |
 
 ### Stale associations
 
@@ -135,23 +135,25 @@ While the sets are unavailable (`optout_unavailable` in the log, `optOut.availab
 
 - There is no AI, publishing or spoiler record update.
 - Ingest, the checkpoint and retractions already queued keep running.
-- No new opt-out retractions are queued.
+- No new opt-out decisions are made. Outstanding retractions from a previously validated snapshot still apply, even if the current refresh fails.
 - Each run tries again. A cached set is never used after its snapshot turns 4 hours old.
 
 ### Retraction
 
-Every run with opt-outs enabled uses two updates in one transaction. Each binds the deny set as one JSON array through `json_each` and seeks `(did, status)` via `posts_did_status`. A failed batch rolls back both updates and stops AI, publishing and record updates (`optout_apply_failed`).
+`meta.optout_applied` contains the last successfully applied denial set, independent of `optout_cache`. On change, the fenced cache write also records `optout_due`. Before another refresh, finish any outstanding application, even after a crash, expiry or unblock. This is a queued retraction obligation, not permission to process posts. A failed apply stops AI, publishing and record updates (`optout_apply_failed`).
+
+Only newly denied DIDs need the two `(did, status)` index updates. Commit those, purge all currently denied candidates from compact pages, advance `optout_applied` (including removals) and clear `optout_due` together. The first run applies the full deny set. Every run filters pending work, publishes, spoiler updates and fallback in memory against both denied and unknown authors. A cached export cannot acquire a new timestamp by reusing the cursor. A source, publisher or entity configuration change invalidates the cache. Do not mix writers.
 
 - **Possibly on the PDS** (`published`, or `publishing` that was sent or attempted): moved to `retract` with reason `opted_out`. The existing retraction step deletes them under the delete tier of the write points, the 429 backoff and endless retries with backoff. It deletes only our record at the deterministic key, at up to 100 a run.
-- **Everything else** (`pending`, `dry_run`, never-sent `publishing`): becomes a `rejected` tombstone with reason `opted_out`, so it is never processed or published, even when Jetstream delivers it again or a dry run is switched to live.
+- **Everything else** (`pending`, `dry_run`, never-sent `publishing`): becomes a `rejected` tombstone with reason `opted_out` in `posts`, or a text-free key on a `seen` page for compact work.
 
 The retraction runs from D1, which tracks every mention this service published. A mention that exists only on the PDS (for example after D1 was reset) is not found this way; `MODE=retract` covers that case.
 
 ### Cost and limits
 
 - Per main run: 3 to 4 public requests, plus the 2.2 MB export once an hour.
-- D1: one cached `meta` read and two indexed `UPDATE`s. Each work query adds `did NOT IN (SELECT value FROM json_each(?))`.
-- Measured in local workerd with the real sets (3,050 denied, 227 unknown, a 107 kB bound JSON array, 2,000 tracked rows):
+- D1: point reads for the cache, due and applied sets. No SQL expansion of the unchanged deny or skip sets. Work queues page past skipped authors; a large unknown backlog can increase reads.
+- Earlier local workerd measurements for a full apply (3,050 denied, 227 unknown, a 107 kB bound JSON array, 2,000 tracked rows):
   - A full refresh took 1.8 s.
   - A cached load took 5 to 9 ms.
   - Applying denials took 5 to 18 ms.
@@ -223,7 +225,7 @@ All amounts are **gross**: published Workers AI token rates (Clef Flash $0.038 a
 - **Live.** On UTC day d of an n-day month the cumulative cap is d/n of the limit.
 - **Spoiler fallback.** Uses only the remainder of the one-time `backfill` ledger, including all previous spend. Do not reset it. This is why the old budget setting still exists.
 - **Window.** Both pools together over the last 31 UTC days. The fallback can only use the window minus a full live month, so live keeps priority.
-- **Reserve before every attempt.** Before each model call, one D1 transaction checks the lease, the pool and the window, then inserts the attempt and adds its hold to both. Concurrent callers cannot both pass. A D1 error denies the call.
+- **Reserve before every wave.** One D1 transaction checks the lease, pool and rolling window against the sum of the individual holds, inserts a unique `in_flight` journal and charges both ledgers. Near a limit, plan a smaller subset in order, then repeat both atomic checks. A small call can fit after a larger one is denied. A D1 error denies the wave.
 - **Integer accounting.** All amounts are integer pico-USD.
 - **Conservative holds, not averages.**
   - The hold is passes × 3 × min(context window, request bytes + 4,096) × the per-token price.
@@ -233,8 +235,8 @@ All amounts are **gross**: published Workers AI token rates (Clef Flash $0.038 a
   - Typical holds are about $0.0006 (Clef Flash) and $0.005 (Clairic Flash). Typical actual costs are about $0.00001 and $0.0001.
 - **Settlement.**
   - When the answers validate and `usage.input_tokens` is a strictly positive integer, the attempt is charged its reported gross cost and the rest of the hold is released.
-  - One transaction finishes the wave's individual `ai_attempt` rows and adjusts the reservation month and day once each. Every update must match exactly one row or the `fence` check aborts the batch. A duplicate cannot refund twice. Overruns are counted even when other refunds make the net delta negative.
-  - Only a provably unlaunched call is fully refunded and removed from the attempt count. Its audit row remains, settled at zero.
+  - One transaction marks the journal settled and adjusts the reservation month and day once each. Match the wave ID, original month, day and complete ordered hold vector. Every update must match exactly one row or the `fence` check aborts the batch. A duplicate cannot refund twice. Overruns are counted even when other refunds make the net delta negative.
+  - Only a provably unlaunched call is fully refunded and removed from the attempt count. New calls do not create `ai_attempt` rows. `budget_month.gross_holds` counts authorized pico-USD before any refunds; `failures` and `unlaunched` count settled failures and unlaunched calls. These diagnostics start at cutover. The existing `attempts`, `reserved_pico`, `disabled`, `overrun_pico` and `ai_day` retain their full history.
   - Errors, timeouts, invalid answers, and missing, zero or invalid usage keep the full hold.
   - If writing the settlement fails, the full hold stays reserved and AI stops for that run.
   - If the reported cost exceeds its hold, that pool is disabled. This is checked even when the answers are malformed.
@@ -321,7 +323,7 @@ Not covered by the $5 AI ceiling and not metered by the code. Estimates use Work
 The checkpoint only makes sense for one Jetstream host, and tracked mentions belong to one repo. Do not edit the pins casually.
 
 - **Jetstream host.** Stop the Worker, run `DELETE FROM meta WHERE key = 'pinned_jetstream'; UPDATE checkpoint SET seq = NULL;`, then deploy with the new URL. Posts between the two hosts are not recovered.
-- **Publisher.** First run `MODE=retract` with the old account until `shutdown_complete`. Then delete `meta.pinned_publisher` and `meta.session`, and configure the new account.
+- **Publisher.** Before shutdown, finish any `in_flight` or `optout_due` recovery with the old account. Run `MODE=retract` until `shutdown_complete`. Pause and drain the lease, then delete `meta.pinned_publisher`, `meta.session`, `meta.optout_cache` and `meta.optout_applied`, and configure the new account.
 
 ## Setup
 
@@ -350,7 +352,7 @@ The `run` log line reports events, candidates, the checkpoint and why ingest sto
 
 ### Manual deployment
 
-Apply migrations through `0006_live_queues.sql` **before deploying this Worker**. Its queries require those indexes. For an existing installation, follow [D1 rollout](#d1-rollout) first. The checked-in defaults are not the deployed settings.
+Apply migrations through `0007_batches.sql` **before deploying this Worker**. Its queries require those indexes. For an existing installation, follow [D1 rollout](#d1-rollout) first. The checked-in defaults are not the deployed settings.
 
 1. The D1 database `review-discovery` exists and its id is in `wrangler.jsonc`. Run `wrangler d1 migrations apply review-discovery --remote`.
 2. The AI Gateway `atmo-watch-reviews` exists (see "Gateway").
@@ -369,7 +371,46 @@ Apply migrations through `0006_live_queues.sql` **before deploying this Worker**
 
 The one-time import has finished. There is no collector, import path, odd-minute job, claim processing, automatic historical dry-run promotion or historical create queue. Edits, deletes, opt-outs, spoiler handling and retractions still cover historical associations. `backfill.atmo.tools` is the active opt-out snapshot source, not part of the retired import.
 
-### Before deploying
+### Batch cutover (0007, from efc0e3d6)
+
+1. Save the deployed version, mode, limits, secrets inventory and trigger. Verify D1 recovery options. Pause with `MODE=off` and wait for every invocation and the five-minute lease to expire. Keep the pause within Jetstream retention. Use one writer only. Record the checkpoint, publisher/source pins, `budget_month`, `ai_day`, point totals, post counts by source/status/stage, retraction and uncertain-write counts. Investigate any unexpected historical queue. Do not clear the checkpoint or any ledger.
+2. Apply `0007_batches.sql` once after 0006. It creates two empty tables and adds three zero-default counters, without converting any existing row. Verify counts, pins and totals are unchanged. Existing live pending rows (about 1,860 at planning time) count against capacity and compete by event time with page entries. They keep stage, answer, retries and TTL. They can still expire if there is not enough budget or throughput. No historical processing job is needed.
+3. Deploy the new version while paused. Restore deployed settings, not repository defaults. Use `ingest` with the pinned publisher for an initial check if appropriate: it honors retractions, refreshes opt-outs and queues posts but cannot spend AI. Restore the intended mode and even-minute schedule promptly. The new cache scope forces a full refresh on first use. Check `run.optOut`, `recovered`, `expired`, `dropped`, checkpoint progress, both spoiler queues, PDS outcomes and budget totals. A nonempty journal during an invocation is normal; repeated recoveries, a persistent `optout_due`, growing queues or failed flushes need investigation. Compare D1 Insights over matched windows.
+
+```sql
+SELECT source, status, stage, count(*) FROM posts GROUP BY 1,2,3;
+SELECT kind, count(*) AS pages, sum(json_array_length(items)) AS entries,
+       sum(length(CAST(items AS BLOB))) AS bytes FROM live_pages GROUP BY 1;
+SELECT month, day, settled, json_array_length(work) AS tasks FROM in_flight;
+SELECT key, json_array_length(value) AS authors FROM meta WHERE key IN ('optout_applied','optout_due');
+SELECT seq, updated_at FROM checkpoint;
+```
+
+### Rollback to efc0e3d6
+
+- Before any new run, the additive migration is compatible with the prior code. **After a run, do not simply switch binaries.** The old version cannot see the pages, retry journal or outstanding denial set. Never restore an old database snapshot to undo this deployment: that can forgive spend and orphan PDS writes.
+- Pause and drain the lease as above. If `in_flight` or `optout_due` is nonempty, use the new code in publisher-enabled `ingest` to finish recovery first, then pause and check again. If recovery cannot finish, stay paused and repair it. Do not delete the journal or refund uncertain reservations by hand.
+- Check for page keys also in `posts` with `SELECT count(*) FROM live_pages, json_each(items) j JOIN posts p ON p.uri = (j.value->>'uri')`. Resolve any overlap first, normally by letting a pending retraction complete on the new version. Record page entry counts. While paused, run [ops/restore-pages.sql](ops/restore-pages.sql) once. This single INSERT restores pending stages, timing and exact six-hour replay keys as old-format rows. A conflict aborts it. It incurs one-time write and index costs. If the result is uncertain, verify counts and key matches before proceeding, never replace rows.
+- Verify every page URI/CID now has the expected status and verify the restored count against the prior total. Only then clear `live_pages` and delete **only** `optout_cache` and `optout_applied` from `meta` to force fresh source reads and a full denial application on any later upgrade. Do not run either version between restore and cleanup. Restore the saved version and configuration. Leave schema additions, PDS state, write points, all spend ledgers and the checkpoint intact.
+
+### Reproducible local measurements (0007)
+
+Run `slots run build -- node bench/d1.mjs 720` on Florian's Mac with the pinned dependencies and base commit present (`36` is a short smoke sample). It bundles each `runOnce` with its own migrations into local Miniflare/workerd, simulates a separate request per invocation and blocks external networking. All calls to AI, Jetstream, opt-out sources, TMDB, AppView and PDS are fakes. The meter sums **D1 `meta.rows_read` and `meta.rows_written`**, including D1's index accounting, for every statement and batch, including lease/pins, opt-out refresh and apply, ingest, inference, publishing, point reservations, retractions, spoiler checks and cleanup. `first()` is metered via the same SQL with `all()` and row zero. Setup, seed data, migration and operator checks are excluded.
+
+| Scenario | Reads efc0e3d6 | Reads 0007 | Writes efc0e3d6 | Writes 0007 |
+|---|---:|---:|---:|---:|
+| Steady day, 720 runs | 19,891,578 | 820,460 | 238,707 | 25,679 |
+| Peak, four runs | 144,999 | 35,456 | 8,890 | 352 |
+| Cutover, first twelve runs | 394,339 | 56,102 | 12,720 | 3,904 |
+
+- Steady: **95.9% fewer reads, 89.2% fewer writes**. Both versions handled 3.6 million events, 14,000 candidates, 16,100 model calls, 840 creates and one retraction. About 5% of events are unrelated deletes. One full denial application plus 60 additions. The biggest remaining reads were rolling PDS write-point checks (497,863) and URI probes (207,361). Most writes were the wave journal and ledgers, publication state and dirty JSON pages. This saves row operations, not necessarily bytes transferred or CPU.
+- Same synthetic history for both: 109,199 rejected and 16,094 published historical posts, 31 days of AI charges, a near-empty remaining spoiler pool, 750 prior point buckets, 3,050 denied and 227 unknown authors. Expiring six-hour keys are seeded in each layout. The steady comparison assumes 70-day retention has reached equilibrium: the base expires 16,100 old call logs; the new version no longer produces them. **During transition, old logs still expire**: in this local sample that adds about 16,100 writes and reads per equivalent day to the new version. Old pending/tombstone cleanup also costs extra. The daily target is not a transition guarantee.
+- Peak: 60,000 events and 240 candidates per run, 39% first-stage pass rate, 100 candidates and 200 calls allowed per run. Both made 556 calls, published 24 and kept 560 waiting. Cutover starts both versions with the same old expiring tombstones, per-call logs and 1,860 live pending rows plus 233 new candidates over 12 ticks; both made 1,236 calls, published 14 and kept 893 waiting. Legacy rows deliberately cost more until drained or expired.
+- These are local counts, not billing or latency guarantees. Steady uses a synthetic 15% first-stage pass rate, 263/544 input tokens, 6% final matches, $8 live monthly ceiling with headroom mid-month, current spoiler answers and no provider outages. The fixture is sized for throughput, not a forecast of deployed settings or sustained monthly coverage. Different pass rates, failures, many edits, backlog, opt-out churn and active spoiler work change the result. A higher acceptance rate may exhaust the budget well before all candidates run. No paid inference or real service was used.
+
+### Historical reference: migration 0006 only
+
+The steps below describe the previous deployment, not the current cutover.
 
 1. Stop imports permanently. Check these counts on the old version. Resolve any historical pending, publishing (including uncertain writes), dry-run or retract rows before switching. Check both spoiler queues separately; investigate unexpected work and let the old job drain a large backlog first. The last snapshot had 109,199 rejected and 16,094 published historical rows, no other historical states, and no outstanding spoiler work.
 
@@ -403,7 +444,7 @@ A successful 50-call wave with existing month/day rows and 300 input tokens per 
 
 ### Retention decisions
 
-- Keep housekeeping every active run. Indexed expiry avoids a new scheduler, delayed privacy deadlines and large catch-up deletes. Keep 70 days of per-attempt audit detail across month boundaries. The rolling guard reads `ai_day`, not the audit log. Shorter retention would reduce storage, not steady-state insert/delete counts, and would discard audit history. Keep ordered, per-attempt reservations so smaller requests can still fit after a denial.
+- Continue expiring legacy per-attempt audit detail at 70 days. The rolling guard reads `ai_day`, not the audit log.
 - Do not delete historical rejects in this rollout. URI conflicts still suppress repeated imports and exact-version replays. The rows no longer enlarge the hot queues. Do not reapply old import files: they can reintroduce raw text with no worker to consume it.
 - Separate, approval-required pruning option: first retire every import artifact and old writer, verify no retained text, and design a minimal URI/CID tombstone with atomic replay checks, edit/delete invalidation and no author text. Test same-version repeats, replacement CIDs, opt-outs, a stale import and rollback before any move. Only then consider a bounded, verified migration of historical rejects. Never prune published, uncertain or retracting rows. Leave legacy columns and `job_lease` alone to avoid a table rewrite and preserve rollback.
 
